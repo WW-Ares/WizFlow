@@ -43,13 +43,13 @@
 
 ## 产物
 
-- `WizFlow.exe`（单文件）
-- `WizFlow-win64-X.Y.Z.zip`（文件夹版）
+- `WizFlow-win64-X.Y.Z.zip`（绿色文件夹版）
+- 不再提供单文件 exe 作为 Release 产物
 
 ## 发布流程
 
 1. 回归：`compileall`、`tests/test_core.py`、`tests/test_monitor_group.py`、`--selftest`
-2. 打包单文件与文件夹版，两个 exe 各跑一次 `--selftest`，再做一次 UI 冒烟
+2. 打包绿色文件夹版，运行一次 `--selftest`，再做一次 UI 冒烟
 3. 提交并推送 `main`
 4. 创建/覆盖 Release：标题纯版本号，正文按上面的模板
 5. 推送与发版需用户确认（用户当次明确授权除外）

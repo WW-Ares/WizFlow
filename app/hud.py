@@ -1,4 +1,4 @@
-"""迷你悬浮窗：310×96，右上角，状态胶囊 + F6/F7/F8 一键操作。
+"""迷你悬浮窗：310×120，右上角，状态胶囊 + F6/F7/F8 一键操作 + 脚本轨迹行。
 
 背景层与文字层分成两个 Toplevel：
 - 背景层允许调透明度，只画卡片和色块；
@@ -17,7 +17,7 @@ from . import theme
 
 TRANSPARENT = "#010203"
 CARD_W = 310
-CARD_H = 96
+CARD_H = 120
 BG = "#14181f"
 BORDER = "#2b3341"
 CHIP_BG = "#1f2530"
@@ -60,6 +60,10 @@ class HudWindow(tk.Toplevel):
         self.click_through = bool(cfg.get("hud.click_through", False))
         self._state = "idle"
         self._status_text = ""
+        self._trace_text = "就绪"
+        self._trace_state = "idle"
+        self._trace_pending = None
+        self._trace_job = None
         self._drag = None
         self._chip_tags = []
         self._card_h = CARD_H
@@ -96,6 +100,7 @@ class HudWindow(tk.Toplevel):
         self.f_lbl = tkfont.Font(family="Microsoft YaHei UI", size=-14)
         self.f_pill = tkfont.Font(family="Microsoft YaHei UI", size=-14, weight="bold")
         self.f_notice = tkfont.Font(family="Microsoft YaHei UI", size=-14)
+        self.f_trace = tkfont.Font(family="Microsoft YaHei UI", size=-13)
 
         self._build_menu()
         self._draw()
@@ -192,6 +197,17 @@ class HudWindow(tk.Toplevel):
                 c.tag_bind(tag, "<Button-1>", lambda _e, a=action: self._chip_click(a))
 
         # 通知区：与卡片一体，从底部延伸出来
+        # 固定运行轨迹行：状态点 + 当前脚本步骤。
+        fc.create_line(16, CARD_H - 27, CARD_W - 16, CARD_H - 27, fill=CHIP_LINE)
+        trace_color = {
+            "running": theme.OK, "done": theme.OK, "paused": theme.WARN,
+            "error": theme.DANGER, "recording": theme.DANGER,
+            "stopped": theme.MUTED, "idle": theme.MUTED,
+        }.get(self._trace_state, theme.MUTED)
+        fc.create_oval(16, CARD_H - 17, 24, CARD_H - 9, fill=trace_color, outline="")
+        trace = self._fit_text(self._trace_text, self.f_trace, CARD_W - 52)
+        _shadow_text(fc, 30, CARD_H - 13, trace, self.f_trace, "#dbe6f5", "w")
+
         if self._notice_text and card_h > CARD_H:
             fc.create_line(16, CARD_H, CARD_W - 16, CARD_H, fill=CHIP_LINE)
             fc.create_text(18, CARD_H + 10, text=self._notice_text, anchor="nw",
@@ -213,6 +229,50 @@ class HudWindow(tk.Toplevel):
         except Exception:
             pass
         return "break"
+
+    def _fit_text(self, text: str, font, max_width: int) -> str:
+        text = str(text or "")
+        if font.measure(text) <= max_width:
+            return text
+        cut = text
+        while cut and font.measure(cut + "…") > max_width:
+            cut = cut[:-1]
+        return (cut.rstrip() + "…") if cut else "…"
+
+    def _format_trace(self, trace: dict) -> str:
+        state = str(trace.get("state", "running") or "running")
+        loop = int(trace.get("loop", 0) or 0)
+        loop_total = int(trace.get("loop_total", 0) or 0)
+        step = int(trace.get("step", 0) or 0)
+        step_total = int(trace.get("step_total", 0) or 0)
+        detail = str(trace.get("detail", "") or "")
+        if state == "idle":
+            return detail or "就绪"
+        parts = []
+        if loop:
+            parts.append("第%d%s轮" % (loop, ("/%d" % loop_total) if loop_total > 0 else ""))
+        if step:
+            parts.append(("%02d/%02d" % (step, step_total)) if step_total > 0 else "%02d" % step)
+        prefix = " ".join(parts)
+        if prefix and detail:
+            return prefix + "  " + detail
+        return prefix or detail or "就绪"
+
+    def set_trace(self, trace: dict):
+        self._trace_pending = dict(trace or {})
+        if self._trace_job is None:
+            try:
+                self._trace_job = self.after(60, self._flush_trace)
+            except Exception:
+                self._trace_job = None
+
+    def _flush_trace(self):
+        self._trace_job = None
+        trace = self._trace_pending or {}
+        self._trace_pending = None
+        self._trace_state = str(trace.get("state", "idle") or "idle")
+        self._trace_text = self._format_trace(trace)
+        self._draw()
 
     def set_status(self, text: str, color: str | None = None):
         t = str(text or "")

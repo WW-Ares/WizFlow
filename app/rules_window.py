@@ -11,14 +11,15 @@ from PIL import Image
 
 from config import ICONS_DIR, ROOT
 from core.actions import action_summary
-from core.monitor_rules import (match_rule, normalize_link,
-                                normalize_monitor_group, normalize_rule,
-                                resolve_rule_templates)
+from core.monitor_rules import (apply_exec_policy, exec_policy_from_group,
+                                match_rule, normalize_link, normalize_monitor_group,
+                                normalize_rule, resolve_rule_templates)
 from core.script import list_scripts
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from . import theme
 from .icon_crop_dialog import IconCropDialog
+from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .area_select_dialog import AreaSelectDialog
 from .window_icon import apply_window_icon
@@ -39,8 +40,6 @@ ACTION_TYPES = [
 TYPE_NAMES = dict(ACTION_TYPES)
 MATCH_DISP = {"任意匹配": "any", "按优先级": "priority", "全部满足": "all", "顺序满足": "sequence"}
 MATCH_REV = {v: k for k, v in MATCH_DISP.items()}
-RUN_DISP = {"持续运行": "continuous", "执行一次": "once"}
-RUN_REV = {v: k for k, v in RUN_DISP.items()}
 LINK_DISP = {"互斥（只执行最高优先级）": "exclusive", "全部同帧命中": "all", "按顺序等待": "sequence"}
 LINK_REV = {v: k for k, v in LINK_DISP.items()}
 BTN_DISP = {"左键": "left", "右键": "right", "中键": "middle", "侧键 X1": "x1", "侧键 X2": "x2"}
@@ -1133,11 +1132,12 @@ class LinkDialog(ctk.CTkToplevel):
 
 class RulesWindow(ctk.CTkToplevel):
     def __init__(self, master, group, region_shot, region, on_save=None, on_insert=None,
-                 on_template_saved=None):
+                 on_template_saved=None, show_policy=False):
         super().__init__(master)
         self.on_save = on_save
         self.on_insert = on_insert
         self.on_template_saved = on_template_saved
+        self.show_policy = bool(show_policy)
         self.group = normalize_monitor_group(copy.deepcopy(group or {}))
         self.region_shot = region_shot
         self.region = [int(v) for v in (region or [0, 0, 0, 0])]
@@ -1184,21 +1184,6 @@ class RulesWindow(ctk.CTkToplevel):
         self.max_var = tk.StringVar(value=str(self.group.get("max_actions_per_tick", 1)))
         entry(grid, width=60, textvariable=self.max_var).grid(row=1, column=3, sticky="w", padx=6)
         label(grid, "0=不限", 9).grid(row=1, column=4, sticky="w")
-        label(grid, "运行模式", 10, theme.MUTED).grid(row=1, column=5, sticky="w", padx=(10, 0))
-        self.run_var = tk.StringVar(value=RUN_REV.get(self.group.get("run_mode", "continuous"), "持续运行"))
-        run_menu = ctk.CTkOptionMenu(grid, variable=self.run_var, values=list(RUN_DISP.keys()),
-                                     width=110, height=28, fg_color=theme.CARD2,
-                                     button_color=theme.LINE)
-        run_menu.grid(row=1, column=6, padx=6)
-        Tooltip(run_menu, "执行一次：首次命中执行后结束；持续运行：直到超时或手动停止")
-        label(grid, "超时(ms)", 10, theme.MUTED).grid(row=1, column=7, sticky="w", padx=(10, 0))
-        self.timeout_var = tk.StringVar(value=str(self.group.get("timeout_ms", 0)))
-        entry(grid, width=80, textvariable=self.timeout_var).grid(row=1, column=8, padx=6)
-        self.stop_var = tk.BooleanVar(value=bool(self.group.get("stop_on_match", False)))
-        stop_sw = ctk.CTkSwitch(grid, text="命中一次后停止", variable=self.stop_var,
-                                font=(theme.FONT, theme.fs(10)), progress_color=theme.ACCENT)
-        stop_sw.grid(row=1, column=9, padx=(10, 0))
-        Tooltip(stop_sw, "首次命中执行动作后立即结束；与运行模式“执行一次”等效")
         label(grid, "组宽限ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
         self.grace_var = tk.StringVar(value=str(self.group.get("grace_ms", 600)))
         entry(grid, width=70, textvariable=self.grace_var).grid(row=1, column=11, padx=6)
@@ -1241,6 +1226,10 @@ class RulesWindow(ctk.CTkToplevel):
         bottom.pack(fill="x", padx=16, pady=(4, 12))
         self.status = label(bottom, "就绪", 9)
         self.status.pack(side="left")
+        if self.show_policy:
+            ctk.CTkButton(bottom, text="运行策略", width=110, height=38,
+                          fg_color=theme.CARD2, hover_color=theme.LINE,
+                          command=self._open_policy).pack(side="right", padx=6)
         ctk.CTkButton(bottom, text="插入到当前脚本", width=150, height=38,
                       fg_color=theme.ACCENT, text_color="#04121f",
                       command=self._insert).pack(side="right", padx=6)
@@ -1265,9 +1254,8 @@ class RulesWindow(ctk.CTkToplevel):
         g["poll_ms"] = max(20, int(float(self.poll_var.get() or 150)))
         g["match_mode"] = MATCH_DISP.get(self.mode_var.get(), "any")
         g["max_actions_per_tick"] = max(0, int(float(self.max_var.get() or 0)))
-        g["run_mode"] = RUN_DISP.get(self.run_var.get(), "continuous")
-        g["timeout_ms"] = max(0, int(float(self.timeout_var.get() or 0)))
-        g["stop_on_match"] = bool(self.stop_var.get())
+        apply_exec_policy(g, exec_policy_from_group(self.group))
+        g["stop_on_match"] = bool(self.group.get("stop_on_match", False))
         g["grace_ms"] = max(0, int(float(self.grace_var.get() or 600)))
         g["rules"] = self.group["rules"]
         g["links"] = self.group["links"]
@@ -1540,6 +1528,18 @@ class RulesWindow(ctk.CTkToplevel):
             return
         text = " → ".join("%s(P%d,%.2f)" % (r["name"], r["priority"], s.score) for r, s in hits)
         self.status.configure(text="本轮顺序：" + text, text_color=theme.OK)
+
+    def _open_policy(self):
+        dlg = MonitorPolicyDialog(
+            self, title="监控节点运行策略", rule_name=self.name_var.get() or "监控组",
+            policy=exec_policy_from_group(self.group), confirm_text="应用",
+            on_save=self._apply_policy)
+        self.wait_window(dlg)
+
+    def _apply_policy(self, policy):
+        apply_exec_policy(self.group, policy)
+        self.status.configure(text="运行策略已更新，保存后写入脚本节点",
+                              text_color=theme.OK)
 
     def _save(self):
         self.group = self._collect()

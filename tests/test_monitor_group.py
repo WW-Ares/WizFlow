@@ -208,6 +208,34 @@ def test_absent_window_resets_fires():
 
 
 
+def test_timeout_policy_actions():
+    tmp = Path(tempfile.mkdtemp(prefix="wiz_mr_timeout_"))
+    a, b = make_templates(tmp)
+    move = [{"type": "move", "position": "center"}]
+    old_grab = mr.grab
+    old_match = mr.match_rule
+    mr.grab = lambda region: object()
+    mr.match_rule = lambda *args, **kwargs: MatchResult(score=0.0, x=0, y=0, w=1, h=1)
+    try:
+        for on_timeout, expected in (("continue", "timeout"), ("stop_script", "stop_script")):
+            g = base_group(a, b, move, move, max_actions=1, run_mode="continuous")
+            g["rules"] = g["rules"][:1]
+            g["timeout_ms"] = 120
+            g["exec_policy"] = {"run_mode": "continuous", "timeout_ms": 120,
+                                "on_timeout": on_timeout}
+            result = {}
+            t = threading.Thread(target=lambda gg=g, rr=result: rr.setdefault(
+                "value", MonitorEngine(TemplateMatcher()).run(
+                    gg, make_player([]), tmp, threading.Event(), threading.Event(), lambda *x: None)))
+            t.start()
+            t.join(timeout=2)
+            assert result.get("value") == expected, (on_timeout, result)
+    finally:
+        mr.grab = old_grab
+        mr.match_rule = old_match
+    return "timeout continue/stop policy ok"
+
+
 def test_action_variants_dryrun():
     from core.actions import ActionContext, execute_actions
     from core.screen import MatchResult
@@ -286,7 +314,8 @@ def test_all_link_no_repeat():
 def main():
     tests = [test_order, test_two_actions, test_exclusive, test_all_link, test_require_absence,
              test_absent_grace_preserves_fires, test_absent_window_resets_fires,
-             test_action_variants_dryrun, test_player_monitor_group, test_all_link_no_repeat]
+             test_timeout_policy_actions, test_action_variants_dryrun,
+             test_player_monitor_group, test_all_link_no_repeat]
     failed = 0
     for fn in tests:
         try:

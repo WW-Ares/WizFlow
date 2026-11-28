@@ -20,7 +20,7 @@ from .actions import ActionContext, execute_actions
 from .hotkeys import parse_hotkey
 from .log import log
 from .monitor_rules import MonitorEngine
-from .script import ScriptDoc, normalize_action
+from .script import ScriptDoc, describe_event, normalize_action
 from .screen import MatchResult, TemplateMatcher, grab, resolve_image_path  # noqa: F401  (tests monkeypatch grab)
 from .winapi import (key_down, key_up, mouse_down, mouse_up, mouse_wheel,
                      set_cursor_pos)
@@ -29,10 +29,12 @@ from .winapi import (key_down, key_up, mouse_down, mouse_up, mouse_wheel,
 class Player:
     def __init__(self, matcher: TemplateMatcher,
                  on_status: Callable[[str, float | None], None],
-                 on_finished: Callable[[str], None]) -> None:
+                 on_finished: Callable[[str], None],
+                 on_trace: Callable[[dict], None] | None = None) -> None:
         self.matcher = matcher
         self.on_status = on_status
         self.on_finished = on_finished
+        self.on_trace = on_trace or (lambda _trace: None)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._paused = threading.Event()
@@ -49,6 +51,38 @@ class Player:
         self.current_script: Path | None = None
         self._progress = 0.0
         self._total = 1
+        self._trace_loop = 0
+        self._trace_loop_total = 0
+        self._trace_step = 0
+        self._trace_step_total = 0
+        self._trace_kind = ""
+        self._trace_detail = ""
+
+    def _emit_trace(self, state: str, detail: str | None = None, **extra) -> None:
+        self._trace_detail = str(detail if detail is not None else self._trace_detail)
+        payload = {
+            "state": state,
+            "detail": self._trace_detail,
+            "loop": self._trace_loop,
+            "loop_total": self._trace_loop_total,
+            "step": self._trace_step,
+            "step_total": self._trace_step_total,
+            "kind": self._trace_kind,
+        }
+        payload.update(extra)
+        try:
+            self.on_trace(payload)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _event_summary(ev: dict) -> str:
+        d = describe_event(ev)
+        kind = str(d.get("kind", "事件"))
+        action = str(d.get("action", "") or "")
+        params = str(d.get("params", "") or "")
+        text = " ".join(x for x in (action, params) if x).strip()
+        return "%s %s" % (kind, text) if text else kind
 
     # ------------------------------------------------------------ public
     def start(self, events: list[dict], loops: int = 1, speed: float = 1.0,
@@ -81,6 +115,7 @@ class Player:
         self._pause_reasons.add(str(reason or "manual"))
         self._paused.set()
         self.paused = True
+        self._emit_trace("paused")
         return True
 
     def resume(self, reason: str | None = None) -> bool:
@@ -94,6 +129,7 @@ class Player:
             return True
         self._paused.clear()
         self.paused = False
+        self._emit_trace("running")
         return True
 
     def toggle_pause(self) -> bool:
@@ -132,6 +168,11 @@ class Player:
                     break
                 self.on_status(("运行中  第 %d/%d 轮" % (idx + 1, loops))
                                if loops > 0 else "运行中[无限]", 0.0)
+                self._trace_loop = idx + 1
+                self._trace_loop_total = loops
+                self._trace_step = 0
+                self._trace_step_total = self._total
+                self._emit_trace("running", "第%d轮开始" % (idx + 1))
                 if not self._exec_events(events, None, top_level=True):
                     reason = "stopped"
                     break
@@ -148,8 +189,12 @@ class Player:
                 self.paused = False
             if reason == "finished":
                 self.on_status("回放完成", 1.0)
+                self._emit_trace("done", "回放完成")
             elif reason == "stopped":
                 self.on_status("已停止", None)
+                self._emit_trace("stopped", "已停止")
+            else:
+                self._emit_trace("error", "回放异常")
             self.on_finished(reason)
 
     def _exec_events(self, events: list[dict], anchor: tuple[int, int] | None,
@@ -159,6 +204,12 @@ class Player:
                 return False
             if not isinstance(ev, dict):
                 continue
+            typ = str(ev.get("type", "event")).lower()
+            if top_level:
+                self._trace_step = i + 1
+                self._trace_step_total = self._total
+                self._trace_kind = typ
+                self._emit_trace("running", self._event_summary(ev))
             delay = float(ev.get("delay", 0) or 0)
             if delay > 0 and not self._wait(delay):
                 return False
@@ -597,9 +648,15 @@ class Player:
 
     def _exec_monitor_group(self, ev: dict) -> bool:
         engine = MonitorEngine(self.matcher)
+
+        def monitor_status(text: str, progress):
+            self.on_status(text, progress)
+            self._trace_kind = "monitor"
+            self._emit_trace("running", text)
+
         try:
             result = engine.run(ev, self, self._script_dir, self._stop, self._paused,
-                                self.on_status)
+                                monitor_status)
         except Exception as exc:
             log("多图标监控异常: %s | %s" % (exc, traceback.format_exc()), "ERROR")
             self.on_status("多图标监控异常: %s" % exc, None)

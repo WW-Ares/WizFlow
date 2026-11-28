@@ -24,13 +24,15 @@ from core.capture import (client_rect_screen, find_window, make_source,
                           window_is_fullscreen)
 from core.log import log
 from core.monitor import LiveMonitor, MonitorProfile, ProbeResult, annotate, crop_match, probe
-from core.monitor_rules import (group_to_event, match_rule, normalize_monitor_group,
+from core.monitor_rules import (DEFAULT_EXEC_POLICY, apply_exec_policy,
+                                 group_to_event, match_rule, normalize_monitor_group,
                                  resolve_rule_templates)
 from core.screen import grab, load_image, resolve_image_path, to_ctk_image
 from core.script import list_scripts, new_script_path
 from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
 from .rules_window import RulesWindow
+from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .key_record_dialog import KeyRecordDialog
 from .widgets import AutoScrollFrame, Card, ImagePanel, Tooltip, entry, label
@@ -716,9 +718,8 @@ class MonitorPageMixin:
         g["name"] = rule.get("name", "监控规则")
         g["rules"] = [dict(rule)]
         g["links"] = []
-        # 单规则脚本节点默认命中一次后结束，避免“点击一次”后无限等待。
-        g["run_mode"] = "once"
-        g["timeout_ms"] = 0
+        # 单规则脚本节点默认命中一次后结束；有限超时避免后续轮次漏检时永久卡住。
+        apply_exec_policy(g, DEFAULT_EXEC_POLICY)
         g["stop_on_match"] = False
         # 插入单条规则只写脚本节点，不能用单规则组覆盖当前方案
         self._insert_multi_group(g, persist=False)
@@ -1067,26 +1068,36 @@ class MonitorPageMixin:
         if not silent:
             self._toast("监控规则已保存：%d 条规则" % len(self.multi_group.get("rules", [])), "ok")
 
-    def _open_rules_window(self):
+    def _open_rules_window(self, group=None, on_save=None, show_policy=False):
         if not self._ensure_region_shot():
             return
         region = self.monitor_profile.region
-        self.multi_group["region"] = [int(v) for v in region]
-        RulesWindow(self, self.multi_group, self.region_shot, region,
-                    on_save=self._save_multi_group,
+        if group is None:
+            self.multi_group["region"] = [int(v) for v in region]
+            edit_group = self.multi_group
+            save_cb = self._save_multi_group
+        else:
+            edit_group = normalize_monitor_group(copy.deepcopy(group))
+            save_cb = on_save
+        RulesWindow(self, edit_group, self.region_shot, region,
+                    on_save=save_cb,
                     on_insert=self._insert_multi_group,
-                    on_template_saved=self._refresh_icons)
+                    on_template_saved=self._refresh_icons,
+                    show_policy=show_policy)
 
-    def _insert_multi_group(self, group=None, persist=True):
+    def _insert_multi_group(self, group=None, persist=True, policy=None):
         g = normalize_monitor_group(group or self.multi_group)
-        if (g.get("run_mode") == "continuous" and int(g.get("timeout_ms", 0) or 0) <= 0
-                and not g.get("stop_on_match")):
-            if not messagebox.askyesno(
-                    "监控节点不会自动结束",
-                    "当前为“持续运行”，超时为 0，且未开启“命中一次后停止”。\n"
-                    "插入后脚本会一直停在这个监控节点，直到手动停止。\n\n"
-                    "仍然插入吗？"):
+        if policy is None:
+            initial = g.get("exec_policy") or DEFAULT_EXEC_POLICY
+            dlg = MonitorPolicyDialog(
+                self, title="插入监控规则到脚本",
+                rule_name=g.get("name", "监控组"), policy=initial,
+                confirm_text="插入")
+            self.wait_window(dlg)
+            policy = dlg.result
+            if policy is None:
                 return
+        apply_exec_policy(g, policy)
         g["region"] = [int(v) for v in self.monitor_profile.region]
         g["capture_mode"] = self.monitor_profile.capture_mode
         if not g.get("rules"):

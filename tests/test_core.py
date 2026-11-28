@@ -901,7 +901,16 @@ def test_mouse_click_delay_roundtrip():
     assert p._exec_events(evs, None)
     assert waits == [333.5], waits
     assert len(events) == 2, events
-    return "mouse click delay save + playback ok"
+
+    fake_up = SimpleNamespace(
+        vars={"button": Value("左键"), "mode": Value("抬起"),
+              "x": Value("10"), "y": Value("20")},
+    )
+    fake_up._num = lambda key, default=0: float(fake_up.vars[key].get()) if key in fake_up.vars else default
+    up_evs = EventEditorDialog._build_events(fake_up, KIND_CLICK, 777.5)
+    assert len(up_evs) == 1 and up_evs[0]["action_type"] == "mouse left up", up_evs
+    assert up_evs[0]["delay"] == 777.5, up_evs
+    return "mouse click/up delay save + playback ok"
 
 
 def test_single_rule_insert_uses_once():
@@ -920,7 +929,8 @@ def test_single_rule_insert_uses_once():
 
     MonitorPageMixin._insert_rule(Fake(), "r1")
     assert captured.get("run_mode") == "once", captured
-    assert captured.get("timeout_ms") == 0, captured
+    assert captured.get("timeout_ms") == 8000, captured
+    assert captured.get("exec_policy", {}).get("on_timeout") == "continue", captured
     assert captured.get("stop_on_match") is False, captured
     assert captured.get("_persist") is False, captured
     return "single rule insert is one-shot"
@@ -944,7 +954,7 @@ def test_hud_notice_click_collapse():
 
     obj = Fake()
     obj._notice_click = lambda: HudWindow._notice_click(obj)
-    result = HudWindow._drag_start(obj, SimpleNamespace(y=100, x_root=1, y_root=2))
+    result = HudWindow._drag_start(obj, SimpleNamespace(y=125, x_root=1, y_root=2))
     assert result == "break", result
     assert obj._drag is None
     assert calls == [("cancel", "timer"), ("collapse", "notice")], calls
@@ -1013,6 +1023,65 @@ Provider Name: NVIDIA
     return "VDD residual parse + cleanup ok"
 
 
+def test_single_instance_activation_event():
+    import threading
+    from core.single_instance import signal_primary, start_listener, stop_listener
+
+    seen = threading.Event()
+    assert start_listener(seen.set), "listener failed to start"
+    try:
+        assert signal_primary(), "activation event signal failed"
+        assert seen.wait(2.0), "activation callback not received"
+    finally:
+        stop_listener()
+    return "named activation event ok"
+
+
+def test_player_trace_callback():
+    traces = []
+    p = Player(TemplateMatcher(), lambda *_a: None, lambda *_a: None, traces.append)
+    events = [{"type": "wait", "ms": 1, "delay": 0}]
+    assert p.start(events, 1, 20.0)
+    wait_player(p)
+    assert any(t.get("state") == "running" and t.get("step") == 1 for t in traces), traces
+    assert any(t.get("state") == "done" for t in traces), traces
+    return "player trace loop/step/done ok"
+
+
+def test_execution_policy_defaults():
+    from core.monitor_rules import (DEFAULT_EXEC_POLICY, apply_exec_policy,
+                                    exec_policy_from_group, normalize_exec_policy)
+
+    assert normalize_exec_policy() == DEFAULT_EXEC_POLICY
+    legacy = exec_policy_from_group({"run_mode": "once", "timeout_ms": 0,
+                                     "stop_on_match": False})
+    assert legacy == {"run_mode": "once", "timeout_ms": 0, "on_timeout": "continue"}, legacy
+    group = {"run_mode": "continuous", "timeout_ms": 0}
+    apply_exec_policy(group, {"run_mode": "once", "timeout_ms": 3500,
+                              "on_timeout": "stop_script"})
+    assert group["exec_policy"]["run_mode"] == "once", group
+    assert group["exec_policy"]["timeout_ms"] == 3500, group
+    assert group["exec_policy"]["on_timeout"] == "stop_script", group
+    return "execution policy defaults + legacy mapping ok"
+
+
+def test_hud_trace_format():
+    from app.hud import CARD_H, HudWindow
+
+    assert CARD_H == 120, CARD_H
+    text = HudWindow._format_trace(None, {
+        "state": "running", "loop": 2, "loop_total": 0,
+        "step": 6, "step_total": 22, "detail": "鼠标左键按下 (832,454)",
+    })
+    assert "第2轮" in text and "06/22" in text and "鼠标左键按下" in text, text
+    paused = HudWindow._format_trace(None, {
+        "state": "paused", "loop": 1, "step": 21, "step_total": 22,
+        "detail": "监控等待 规则3",
+    })
+    assert "第1轮" in paused and "21/22" in paused, paused
+    return "HUD trace formatting ok"
+
+
 def main():
     tests = [test_monitor_hit_and_anchor, test_monitor_timeout, test_monitor_click_modes,
              test_monitor_key_action, test_hotkey_parse,
@@ -1028,7 +1097,9 @@ def main():
              test_window_geometry, test_hotkey_conflicts,
              test_standalone_modifier_roundtrip, test_mouse_click_delay_roundtrip,
              test_single_rule_insert_uses_once,
-             test_hud_notice_click_collapse, test_vdd_residual_cleanup]
+             test_hud_notice_click_collapse, test_vdd_residual_cleanup,
+             test_single_instance_activation_event, test_player_trace_callback,
+             test_execution_policy_defaults, test_hud_trace_format]
     failed = 0
     for fn in tests:
         try:

@@ -1,7 +1,6 @@
 """PyInstaller 打包脚本。
 
-    python build.py           单文件
-    python build.py --dir     文件夹模式（启动更快、误报更少）
+    python build.py           绿色文件夹版（唯一 Release 产物）
 """
 from __future__ import annotations
 
@@ -13,9 +12,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    mode = "--onedir" if "--dir" in sys.argv else "--onefile"
     args = [
-        sys.executable, "-m", "PyInstaller", mode,
+        sys.executable, "-m", "PyInstaller", "--onedir",
         "--noconfirm", "--clean", "--windowed",
         "--name", "WizFlow",
         "--icon", str(ROOT / "assets" / "logo.ico"),
@@ -33,17 +31,14 @@ def main() -> int:
     print(" ".join(args))
     rc = subprocess.call(args, cwd=str(ROOT))
     if rc == 0:
-        if mode == "--onedir":
-            runnable = ROOT / "dist" / "WizFlow" / "WizFlow.exe"
-            # 中间产物 exe 没有 _internal，双击会报 python313.dll 找不到，构建后删掉避免误启动
-            intermediate = ROOT / "build" / "WizFlow" / "WizFlow.exe"
-            try:
-                if intermediate.exists():
-                    intermediate.unlink()
-            except Exception:
-                pass
-        else:
-            runnable = ROOT / "dist" / "WizFlow.exe"
+        runnable = ROOT / "dist" / "WizFlow" / "WizFlow.exe"
+        # 中间产物 exe 没有 _internal，双击会报 python313.dll 找不到，构建后删掉避免误启动
+        intermediate = ROOT / "build" / "WizFlow" / "WizFlow.exe"
+        try:
+            if intermediate.exists():
+                intermediate.unlink()
+        except Exception:
+            pass
         print("=" * 60)
         print("RUN THIS:", runnable)
         print("=" * 60)

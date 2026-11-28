@@ -339,8 +339,19 @@ def _acquire_single_instance() -> bool:
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         _MUTEX = k32.CreateMutexW(None, False, "WizFlow.Desktop.SingleInstance")
         if ctypes.get_last_error() == 183:
-            _focus_existing_window()
+            try:
+                from core.single_instance import signal_primary
+                signaled = signal_primary()
+            except Exception:
+                signaled = False
+            if not signaled:
+                _focus_existing_window()
             return False
+        try:
+            from core.single_instance import create_primary_event
+            create_primary_event()
+        except Exception:
+            pass
         return True
     except Exception:
         return True

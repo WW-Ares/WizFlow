@@ -67,7 +67,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self._restore_window_rect()
         self.matcher = TemplateMatcher()
         self.recorder = Recorder(self._record_callback)
-        self.player = Player(self.matcher, self._player_status, self._player_finished)
+        self.player = Player(self.matcher, self._player_status, self._player_finished,
+                             self._player_trace)
         self.hotkeys: HotkeyManager | None = None
         self.rules_engine = BackgroundRuleEngine(
             lambda: self.cfg.data,
@@ -93,6 +94,11 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.input_stop = threading.Event()
         threading.Thread(target=self._input_worker, name="wizflow-input",
                          daemon=True).start()
+        try:
+            from core.single_instance import start_listener
+            start_listener(lambda: self.ui_queue.put(("tray", "show")))
+        except Exception:
+            pass
 
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(1, weight=1)
@@ -432,6 +438,9 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
     def _player_finished(self, reason: str):
         self.ui_queue.put(("player_done", reason))
 
+    def _player_trace(self, trace: dict):
+        self.ui_queue.put(("player_trace", trace))
+
     def _pump(self):
         try:
             for _ in range(200):
@@ -443,6 +452,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                     self._apply_player_status(msg[1], msg[2])
                 elif kind == "player_done":
                     self._apply_player_done(msg[1])
+                elif kind == "player_trace":
+                    self._apply_player_trace(msg[1])
                 elif kind == "hotkey":
                     self._handle_hotkey(msg[1])
                 elif kind == "live":
@@ -729,6 +740,11 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             if self.tray is not None:
                 self.tray.stop()
                 self.tray = None
+        except Exception:
+            pass
+        try:
+            from core.single_instance import stop_listener
+            stop_listener()
         except Exception:
             pass
         try:

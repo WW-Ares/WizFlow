@@ -744,7 +744,12 @@ class EventEditorDialog(ctk.CTkToplevel):
                   "action": [x, y], "delay": 0}
             if mode == "单击":
                 return [down, up]
-            return [down if mode == "按下" else up]
+            if mode == "按下":
+                return [down]
+            # 单独编辑抬起节点时，延迟属于该节点本身，不能沿用组合单击的 0。
+            up = dict(up)
+            up["delay"] = delay
+            return [up]
 
         if kind == KIND_MOVE:
             x = int(self._num("x"))

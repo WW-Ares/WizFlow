@@ -17,6 +17,7 @@ from config import LOGS_DIR, SCRIPTS_DIR
 from . import theme
 from core.hotkeys import parse_hotkey
 from core.log import log
+from core.monitor_rules import group_to_event, normalize_monitor_group
 from core.script import ScriptDoc, describe_event, list_scripts, new_script_path
 from .event_editor import EventEditorDialog
 from .widgets import Card, Tooltip, entry, label
@@ -535,13 +536,28 @@ class RecordPageMixin:
         ev = evs[i]
         typ = str(ev.get("type", "")).lower()
         if typ == "monitor_group":
+            node_group = normalize_monitor_group(copy.deepcopy(ev))
+
+            def save_group(new):
+                updated = group_to_event(new)
+                updated["delay"] = float(ev.get("delay", 0) or 0)
+                if ev.get("note"):
+                    updated["note"] = ev["note"]
+                for key in ("scheme_id", "scheme_name"):
+                    if ev.get(key):
+                        updated[key] = ev[key]
+                evs[i] = updated
+                self._rebuild_events()
+                self._select_range(i, i)
+                self._toast("监控组节点已更新（未保存）", "ok")
+
             self._show_page("monitor")
             if hasattr(self, "_open_rules_window"):
                 try:
-                    self._open_rules_window()
-                except Exception:
-                    pass
-            self._toast("多图标监控组请在「区域监控」页编辑", "info")
+                    self._open_rules_window(group=node_group, on_save=save_group,
+                                            show_policy=True)
+                except Exception as exc:
+                    self._toast("监控组节点编辑失败：%s" % exc, "error")
             return
         if typ == "monitor":
             events = self._node_dialog(ev)
@@ -853,6 +869,13 @@ class RecordPageMixin:
                 self._set_header("已完成", theme.OK)
             elif "停止" in text:
                 self._set_header("已停止", theme.WARN)
+
+    def _apply_player_trace(self, trace: dict):
+        try:
+            if self.hud is not None:
+                self.hud.set_trace(trace)
+        except Exception:
+            pass
 
     def _apply_player_done(self, reason: str):
         self._sync_rule_engine_pause()

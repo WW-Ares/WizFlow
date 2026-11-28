@@ -69,6 +69,51 @@ def _f(v, d=0.0):
         return d
 
 
+DEFAULT_EXEC_POLICY = {
+    "run_mode": "once",
+    "timeout_ms": 8000,
+    "on_timeout": "continue",
+}
+
+
+def normalize_exec_policy(d: dict | None = None) -> dict:
+    d = d or {}
+    mode = str(d.get("run_mode", d.get("mode", "once")) or "once").lower()
+    if mode not in ("once", "continuous"):
+        mode = "once"
+    on_timeout = str(d.get("on_timeout", "continue") or "continue").lower()
+    if on_timeout not in ("continue", "stop_script"):
+        on_timeout = "continue"
+    return {
+        "run_mode": mode,
+        "timeout_ms": max(0, _i(d.get("timeout_ms", 8000), 8000)),
+        "on_timeout": on_timeout,
+    }
+
+
+def exec_policy_from_group(d: dict | None = None) -> dict:
+    d = d or {}
+    if isinstance(d.get("exec_policy"), dict):
+        return normalize_exec_policy(d["exec_policy"])
+    legacy_mode = str(d.get("run_mode", "continuous") or "continuous").lower()
+    if d.get("stop_on_match"):
+        legacy_mode = "once"
+    return normalize_exec_policy({
+        "run_mode": legacy_mode,
+        "timeout_ms": d.get("timeout_ms", 0),
+        "on_timeout": d.get("on_timeout", "continue"),
+    })
+
+
+def apply_exec_policy(d: dict, policy: dict | None) -> dict:
+    p = normalize_exec_policy(policy)
+    d["exec_policy"] = dict(p)
+    d["run_mode"] = p["run_mode"]
+    d["timeout_ms"] = p["timeout_ms"]
+    d["on_timeout"] = p["on_timeout"]
+    return p
+
+
 def normalize_rule(d: dict, idx: int = 0) -> dict:
     out = dict(DEFAULTS_RULE)
     d = d or {}
@@ -153,8 +198,11 @@ def normalize_monitor_group(d: dict) -> dict:
     out["poll_ms"] = max(20, _i(d.get("poll_ms", 150), 150))
     out["match_mode"] = str(d.get("match_mode", "any"))
     out["max_actions_per_tick"] = max(0, _i(d.get("max_actions_per_tick", 1), 1))
-    out["run_mode"] = str(d.get("run_mode", "continuous"))
-    out["timeout_ms"] = max(0, _i(d.get("timeout_ms", 0), 0))
+    policy = exec_policy_from_group(d)
+    out["exec_policy"] = policy
+    out["run_mode"] = policy["run_mode"]
+    out["timeout_ms"] = policy["timeout_ms"]
+    out["on_timeout"] = policy["on_timeout"]
     out["grace_ms"] = max(0, _i(d.get("grace_ms", 600), 600))
     out["on_none_present"] = [a for a in (d.get("on_none_present") or [])
                               if isinstance(a, dict)]
@@ -316,8 +364,11 @@ class MonitorEngine:
         link_states = {l["id"]: {"step": 0, "deadline": 0.0, "prev_hit": False} for l in links}
         gseq = {"idx": 0, "deadline": 0.0}
         t0 = time.perf_counter()
-        endless = (group["run_mode"] == "continuous" and group["timeout_ms"] <= 0
-                   and not group["stop_on_match"])
+        policy = group.get("exec_policy") or exec_policy_from_group(group)
+        run_mode = policy["run_mode"]
+        timeout_ms = policy["timeout_ms"]
+        on_timeout = policy["on_timeout"]
+        endless = run_mode == "continuous" and timeout_ms <= 0 and not group["stop_on_match"]
         on_status("多图标监控启动：%d 条规则%s"
                   % (len(rules), " · 持续运行（需手动停止）" if endless else ""), None)
 
@@ -522,10 +573,13 @@ class MonitorEngine:
                 st = states[r["id"]]
                 st.prev_hit = results[r["id"]].score >= r["threshold"]
 
-            if group["run_mode"] == "once" and fired_this:
+            if run_mode == "once" and fired_this:
                 return "ok"
-            if group["timeout_ms"] > 0 and (time.perf_counter() - t0) * 1000.0 >= group["timeout_ms"]:
-                on_status("监控组超时结束", None)
+            if timeout_ms > 0 and (time.perf_counter() - t0) * 1000.0 >= timeout_ms:
+                if on_timeout == "stop_script":
+                    on_status("监控组超时，停止当前脚本", None)
+                    return "stop_script"
+                on_status("监控组超时，继续下一步", None)
                 return "timeout"
             stop_event.wait(max(0.02, group["poll_ms"] / 1000.0))
         return "stopped"
