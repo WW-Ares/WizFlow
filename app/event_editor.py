@@ -67,6 +67,41 @@ def combo_from_action(action) -> str:
     return "vk_%d" % vk
 
 
+def build_key_events(combo: str, mode: str = "按下并抬起",
+                     hold_ms: float = 40, delay_ms: float = 0) -> list[dict] | None:
+    """把按键组合转成回放事件；单独修饰键也必须可保存和回放。"""
+    combo = str(combo or "").strip()
+    parsed = parse_hotkey(combo, allow_modifier_only=True)
+    if not parsed:
+        return None
+    mods, vk = parsed
+    main_name = combo.split("+")[-1].strip().lower()
+    hold = max(0, int(hold_ms))
+    mod_keys = [m for m in ("ctrl", "alt", "shift", "win") if mods & MOD_MASKS[m]]
+    out: list[dict] = []
+
+    def key_ev(k, n, phase, d):
+        return {"type": "event", "event_type": "EK", "action_type": "key %s" % phase,
+                "action": [int(k), n, 1 if int(k) in EXTENDED_VKS else 0], "delay": d}
+
+    first = float(delay_ms)
+    if mode in ("按下", "按下并抬起"):
+        for m in mod_keys:
+            out.append(key_ev(MOD_VKS[m], m, "down", first))
+            first = 0
+        out.append(key_ev(vk, main_name, "down", first))
+        first = 0
+        if mode == "按下并抬起":
+            out.append(key_ev(vk, main_name, "up", hold))
+            for m in reversed(mod_keys):
+                out.append(key_ev(MOD_VKS[m], m, "up", 0))
+    else:
+        out.append(key_ev(vk, main_name, "up", first))
+        for m in reversed(mod_keys):
+            out.append(key_ev(MOD_VKS[m], m, "up", 0))
+    return out
+
+
 class EventEditorDialog(ctk.CTkToplevel):
     def __init__(self, master, event: dict | None = None, script_dir: Path | None = None):
         super().__init__(master)
@@ -730,41 +765,13 @@ class EventEditorDialog(ctk.CTkToplevel):
             if not combo:
                 self._warn("请先录制一个按键")
                 return None
-            parsed = parse_hotkey(combo)
-            if not parsed:
-                self._warn("按键格式无效：%s" % combo)
-                return None
-            mods, vk = parsed
-            main_name = combo.split("+")[-1].strip().lower()
-            if main_name.startswith("vk_") or main_name in ("ctrl", "alt", "shift", "win"):
-                name = main_name
-            else:
-                name = main_name
             mode = self.vars["mode"].get()
             hold = max(0, int(self._num("hold")))
-            mod_keys = [m for m in ("ctrl", "alt", "shift", "win") if mods & MOD_MASKS[m]]
-            out: list[dict] = []
-
-            def key_ev(k, n, phase, d):
-                return {"type": "event", "event_type": "EK", "action_type": "key %s" % phase,
-                        "action": [int(k), n, 1 if int(k) in EXTENDED_VKS else 0], "delay": d}
-
-            first = delay
-            if mode in ("按下", "按下并抬起"):
-                for m in mod_keys:
-                    out.append(key_ev(MOD_VKS[m], m, "down", first))
-                    first = 0
-                out.append(key_ev(vk, name, "down", first))
-                first = 0
-                if mode == "按下并抬起":
-                    out.append(key_ev(vk, name, "up", hold))
-                    for m in reversed(mod_keys):
-                        out.append(key_ev(MOD_VKS[m], m, "up", 0))
-            else:
-                out.append(key_ev(vk, name, "up", first))
-                for m in reversed(mod_keys):
-                    out.append(key_ev(MOD_VKS[m], m, "up", 0))
-            return out
+            events = build_key_events(combo, mode, hold, delay)
+            if not events:
+                self._warn("按键格式无效：%s" % combo)
+                return None
+            return events
 
         if kind == KIND_TEXT:
             text = self.text_box.get("1.0", "end-1c")

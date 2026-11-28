@@ -259,6 +259,8 @@ def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0)) -> 
 class RuleState:
     streak: int = 0
     hit_since: float = 0.0
+    miss_since: float = 0.0
+    present: bool = False
     presence_fires: int = 0
     prev_hit: bool = False
     last_fire: float = 0.0
@@ -314,7 +316,10 @@ class MonitorEngine:
         link_states = {l["id"]: {"step": 0, "deadline": 0.0, "prev_hit": False} for l in links}
         gseq = {"idx": 0, "deadline": 0.0}
         t0 = time.perf_counter()
-        on_status("多图标监控启动：%d 条规则" % len(rules), None)
+        endless = (group["run_mode"] == "continuous" and group["timeout_ms"] <= 0
+                   and not group["stop_on_match"])
+        on_status("多图标监控启动：%d 条规则%s"
+                  % (len(rules), " · 持续运行（需手动停止）" if endless else ""), None)
 
         while not stop_event.is_set():
             if pause_event.is_set():
@@ -330,6 +335,12 @@ class MonitorEngine:
             results = {}
             for rule in rules:
                 if not rule.get("enabled", True):
+                    st = states[rule["id"]]
+                    st.hit_since = 0.0
+                    st.miss_since = 0.0
+                    st.present = False
+                    st.streak = 0
+                    st.presence_fires = 0
                     results[rule["id"]] = MatchResult()
                     continue
                 try:
@@ -342,18 +353,32 @@ class MonitorEngine:
                 if res.score >= rule["threshold"]:
                     if st.hit_since == 0:
                         st.hit_since = now
+                    st.miss_since = 0.0
                     st.streak += 1
                     st.last_match = res
                 else:
-                    st.hit_since = 0
+                    if st.miss_since == 0:
+                        st.miss_since = now
+                    st.hit_since = 0.0
                     st.streak = 0
+
+            # 出现/消失沿用与后台规则相同的时间制语义：短暂漏帧不重置次数。
+            for rule in rules:
+                if not rule.get("enabled", True):
+                    continue
+                st = states[rule["id"]]
+                hit = results[rule["id"]].score >= rule["threshold"]
+                if (not st.present and hit and st.hit_since
+                        and (now - st.hit_since) >= rule["present_ms"]):
+                    st.present = True
+                elif (st.present and not hit and st.miss_since
+                      and (now - st.miss_since) >= rule["absent_ms"]):
+                    st.present = False
                     st.presence_fires = 0
 
             def eligible(rule):
                 st = states[rule["id"]]
-                if not rule.get("enabled", True):
-                    return False
-                if not st.hit_since or (now - st.hit_since) < rule["present_ms"]:
+                if not rule.get("enabled", True) or not st.present:
                     return False
                 fires = max(0, int(rule.get("fires_per_present", 1) or 0))
                 if fires and st.presence_fires >= fires:

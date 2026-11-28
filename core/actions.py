@@ -164,7 +164,7 @@ def _do_key(player, action):
     if not keys:
         return "ok"
     hold = max(1, _num(action.get("hold_ms", 40), 40))
-    parsed = parse_hotkey(keys)
+    parsed = parse_hotkey(keys, allow_modifier_only=True)
     if not parsed:
         log("无效按键: %s" % keys, "WARN")
         return "bad_key"
@@ -388,7 +388,7 @@ def _input_action(action, center, stop_event, dry_run) -> str:
         if not keys:
             return "ok"
         hold = max(1, _num(action.get("hold_ms", 40), 40))
-        parsed = parse_hotkey(keys)
+        parsed = parse_hotkey(keys, allow_modifier_only=True)
         if not parsed:
             return "bad_key"
         mods, vk = parsed

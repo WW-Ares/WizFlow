@@ -274,6 +274,18 @@ class HudWindow(tk.Toplevel):
         except Exception:
             self._notice_hide_job = None
 
+    def _notice_click(self):
+        if self.click_through or not self._notice_text:
+            return
+        job = self._notice_hide_job
+        self._notice_hide_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._collapse_notice()
+
     def _collapse_notice(self):
         self._notice_hide_job = None
         if not self._notice_text:
@@ -405,7 +417,11 @@ class HudWindow(tk.Toplevel):
 
     def _drag_start(self, e):
         if self.click_through:
-            return
+            return "break"
+        # 通知展开区点击即收起，不触发拖动。
+        if self._notice_text and e.y >= CARD_H:
+            self._notice_click()
+            return "break"
         self._drag = (e.x_root, e.y_root, self.winfo_x(), self.winfo_y())
 
     def _drag_move(self, e):

@@ -371,7 +371,7 @@ def main() -> int:
         import customtkinter as ctk
         ctk.deactivate_automatic_dpi_awareness()
         Config()
-        # 全项目固定排版，无缩放档位
+        # 全项目固定字号与控件尺寸
         from app import theme as _theme
         ctk.set_widget_scaling(_theme.WIDGET_SCALE)
     except Exception:

@@ -290,8 +290,10 @@ def test_event_describe():
     d = describe_event({"type": "event", "event_type": "EK", "action_type": "key down",
                         "action": [65, "a", 0]})
     assert d["action"] == "按键按下" and d["params"] == "A", d
-    d = describe_event({"type": "monitor_group", "rules": [1, 2], "match_mode": "all"})
+    d = describe_event({"type": "monitor_group", "rules": [1, 2], "match_mode": "all",
+                        "run_mode": "continuous"})
     assert d["kind"] == "监控组" and "2 条规则" in d["params"], d
+    assert "持续运行" in d["params"], d
     d = describe_event({"type": "wait", "ms": 500})
     assert d["kind"] == "等待" and "500" in d["params"], d
     return "mouse/key/group/wait cn ok"
@@ -848,6 +850,169 @@ def test_hotkey_conflicts():
     return "case-insensitive conflict ok"
 
 
+def test_standalone_modifier_roundtrip():
+    from app.event_editor import build_key_events
+    from core.hotkeys import parse_hotkey
+
+    assert parse_hotkey("alt") is None
+    assert parse_hotkey("alt", allow_modifier_only=True) == (0, 0x12)
+    evs = build_key_events("alt", "按下", 40, 750.5)
+    assert evs and len(evs) == 1, evs
+    assert evs[0]["action"][:2] == [0x12, "alt"], evs
+    assert evs[0]["delay"] == 750.5, evs
+
+    combo = build_key_events("alt+a", "按下并抬起", 40, 0)
+    assert [e["action_type"] for e in combo] == ["key down", "key down", "key up", "key up"], combo
+    assert [e["action"][0] for e in combo] == [0x12, 65, 65, 0x12], combo
+
+    p = Player(TemplateMatcher(), lambda *_a: None, lambda *_a: None)
+    delays, events = [], []
+    p._wait = lambda ms: delays.append(float(ms)) or True
+    p._exec_event = lambda ev, _anchor: events.append(ev)
+    assert p._exec_events(evs, None)
+    assert delays == [750.5], delays
+    assert events == evs, events
+    return "standalone modifiers + delay playback ok"
+
+
+def test_mouse_click_delay_roundtrip():
+    from types import SimpleNamespace
+    from app.event_editor import EventEditorDialog, KIND_CLICK
+
+    class Value:
+        def __init__(self, value):
+            self.value = value
+        def get(self):
+            return self.value
+
+    fake = SimpleNamespace(
+        vars={"button": Value("左键"), "mode": Value("单击"),
+              "x": Value("10"), "y": Value("20")},
+        _num=lambda key, default=0: float(fake.vars[key].get()) if key in fake.vars else default,
+    )
+    evs = EventEditorDialog._build_events(fake, KIND_CLICK, 333.5)
+    assert [e["action_type"] for e in evs] == ["mouse left down", "mouse left up"], evs
+    assert [e["delay"] for e in evs] == [333.5, 0], evs
+
+    p = Player(TemplateMatcher(), lambda *_a: None, lambda *_a: None)
+    waits, events = [], []
+    p._wait = lambda ms: waits.append(float(ms)) or True
+    p._exec_event = lambda ev, _anchor: events.append(ev)
+    assert p._exec_events(evs, None)
+    assert waits == [333.5], waits
+    assert len(events) == 2, events
+    return "mouse click delay save + playback ok"
+
+
+def test_single_rule_insert_uses_once():
+    from app.page_monitor import MonitorPageMixin
+
+    captured = {}
+
+    class Fake:
+        multi_group = {"region": [0, 0, 100, 100], "poll_ms": 150}
+        def _rules(self):
+            return [{"id": "r1", "name": "R1", "template": "icons/a.png",
+                     "actions": [{"type": "click", "clicks": 1}]}]
+        def _insert_multi_group(self, group, persist=True):
+            captured.update(group)
+            captured["_persist"] = persist
+
+    MonitorPageMixin._insert_rule(Fake(), "r1")
+    assert captured.get("run_mode") == "once", captured
+    assert captured.get("timeout_ms") == 0, captured
+    assert captured.get("stop_on_match") is False, captured
+    assert captured.get("_persist") is False, captured
+    return "single rule insert is one-shot"
+
+
+def test_hud_notice_click_collapse():
+    from types import SimpleNamespace
+    from app.hud import HudWindow
+
+    calls = []
+
+    class Fake:
+        click_through = False
+        _notice_text = "notice"
+        _notice_hide_job = "timer"
+        _drag = None
+        def after_cancel(self, job):
+            calls.append(("cancel", job))
+        def _collapse_notice(self):
+            calls.append(("collapse", self._notice_text))
+
+    obj = Fake()
+    obj._notice_click = lambda: HudWindow._notice_click(obj)
+    result = HudWindow._drag_start(obj, SimpleNamespace(y=100, x_root=1, y_root=2))
+    assert result == "break", result
+    assert obj._drag is None
+    assert calls == [("cancel", "timer"), ("collapse", "notice")], calls
+    return "notice click collapses without dragging"
+
+
+def test_vdd_residual_cleanup():
+    from core import vdisplay_parsec as vp
+
+    devices_text = """实例 ID: ROOT\\DISPLAY\\0002
+Device Description: Parsec Virtual Display Adapter
+Class Name: Display
+
+Instance ID: ROOT\\DISPLAY\\0001
+Device Description: Another Display
+Class Name: Display
+"""
+    drivers_text = """Published Name: oem117.inf
+Original Name: mm.inf
+Provider Name: Parsec Cloud, Inc.
+Class Name: Display
+
+Published Name: oem112.inf
+Original Name: nv_dispi.inf
+Provider Name: NVIDIA
+"""
+    devices, packages = vp._parse_pnputil_residuals(devices_text, drivers_text)
+    assert devices == ["ROOT\\DISPLAY\\0002"], devices
+    assert packages == ["oem117.inf"], packages
+
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_vdd_"))
+    (tmp / "driver").mkdir()
+    (tmp / "nefconw.exe").write_bytes(b"")
+    (tmp / "driver" / "mm.inf").write_bytes(b"")
+    before = {"devices": devices, "packages": packages, "installed": True,
+              "active": 1, "error": ""}
+    after = {"devices": [], "packages": [], "installed": False, "active": 0, "error": ""}
+    responses = [before, after]
+    commands = []
+    originals = {}
+    try:
+        originals["driver_dir"] = vp.driver_dir
+        originals["ensure_off"] = vp.ensure_off
+        originals["residual_info"] = vp.residual_info
+        originals["_run_driver_commands"] = vp._run_driver_commands
+        originals["log"] = vp.log
+        originals["sleep"] = vp.time.sleep
+        vp.driver_dir = lambda: tmp
+        vp.ensure_off = lambda wait_ms=1200: None
+        vp.residual_info = lambda: responses.pop(0)
+        vp._run_driver_commands = lambda cmds, tag: (commands.extend(cmds), (0, ""))[1]
+        vp.log = lambda *_a, **_k: None
+        vp.time.sleep = lambda _s: None
+        err = vp.cleanup_driver()
+    finally:
+        vp.driver_dir = originals["driver_dir"]
+        vp.ensure_off = originals["ensure_off"]
+        vp.residual_info = originals["residual_info"]
+        vp._run_driver_commands = originals["_run_driver_commands"]
+        vp.log = originals["log"]
+        vp.time.sleep = originals["sleep"]
+    assert err == "", err
+    flat = [" ".join(cmd) for cmd in commands]
+    assert any("--remove-device-node" in c for c in flat), flat
+    assert any("/delete-driver oem117.inf /uninstall /force" in c for c in flat), flat
+    return "VDD residual parse + cleanup ok"
+
+
 def main():
     tests = [test_monitor_hit_and_anchor, test_monitor_timeout, test_monitor_click_modes,
              test_monitor_key_action, test_hotkey_parse,
@@ -860,7 +1025,10 @@ def main():
              test_supervisor_edges, test_pause_reasons,
              test_inline_node_actions, test_background_rules, test_template_path_resolution,
              test_background_rule_modes, test_input_actions,
-             test_window_geometry, test_hotkey_conflicts]
+             test_window_geometry, test_hotkey_conflicts,
+             test_standalone_modifier_roundtrip, test_mouse_click_delay_roundtrip,
+             test_single_rule_insert_uses_once,
+             test_hud_notice_click_collapse, test_vdd_residual_cleanup]
     failed = 0
     for fn in tests:
         try:

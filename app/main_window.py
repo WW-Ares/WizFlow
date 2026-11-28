@@ -39,7 +39,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
     def __init__(self) -> None:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
-        # 统一默认字体族与字号：未显式写 font 的控件也跟随界面缩放
+        # 统一默认字体族与字号：未显式写 font 的控件也使用统一字号
         ctk.ThemeManager.theme["CTkFont"]["family"] = theme.FONT
         ctk.ThemeManager.theme["CTkFont"]["size"] = theme.fs(13)
 

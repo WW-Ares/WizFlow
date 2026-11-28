@@ -590,9 +590,11 @@ class MonitorPageMixin:
             ctk.CTkButton(srow, text="删除", width=40, height=22, fg_color=theme.DANGER,
                           text_color="white", font=(theme.FONT, theme.fs(9)),
                           command=lambda r=rid: self._delete_rule(r)).pack(side="right", padx=2)
-            ctk.CTkButton(srow, text="插入", width=40, height=22, fg_color=theme.CARD2,
-                          hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
-                          command=lambda r=rid: self._insert_rule(r)).pack(side="right", padx=2)
+            insert_btn = ctk.CTkButton(srow, text="插入", width=40, height=22, fg_color=theme.CARD2,
+                                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
+                                       command=lambda r=rid: self._insert_rule(r))
+            insert_btn.pack(side="right", padx=2)
+            Tooltip(insert_btn, "插入为脚本节点；首次命中并执行动作后结束")
             resbox = ctk.CTkFrame(srow, fg_color="transparent")
             resbox.pack(side="right", padx=(0, 4))
             rule_on = bool(rule.get("enabled", True))
@@ -714,6 +716,10 @@ class MonitorPageMixin:
         g["name"] = rule.get("name", "监控规则")
         g["rules"] = [dict(rule)]
         g["links"] = []
+        # 单规则脚本节点默认命中一次后结束，避免“点击一次”后无限等待。
+        g["run_mode"] = "once"
+        g["timeout_ms"] = 0
+        g["stop_on_match"] = False
         # 插入单条规则只写脚本节点，不能用单规则组覆盖当前方案
         self._insert_multi_group(g, persist=False)
 
@@ -1073,6 +1079,14 @@ class MonitorPageMixin:
 
     def _insert_multi_group(self, group=None, persist=True):
         g = normalize_monitor_group(group or self.multi_group)
+        if (g.get("run_mode") == "continuous" and int(g.get("timeout_ms", 0) or 0) <= 0
+                and not g.get("stop_on_match")):
+            if not messagebox.askyesno(
+                    "监控节点不会自动结束",
+                    "当前为“持续运行”，超时为 0，且未开启“命中一次后停止”。\n"
+                    "插入后脚本会一直停在这个监控节点，直到手动停止。\n\n"
+                    "仍然插入吗？"):
+                return
         g["region"] = [int(v) for v in self.monitor_profile.region]
         g["capture_mode"] = self.monitor_profile.capture_mode
         if not g.get("rules"):

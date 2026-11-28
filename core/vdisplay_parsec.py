@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as w
+import re
 import shutil
 import subprocess
 import tempfile
@@ -287,7 +288,7 @@ def _run_driver_commands(commands: list[list[str]], tag: str) -> tuple[int, str]
             return 0, "OK"
         if code == -2:
             return code, err
-        return code if code != 0 else -1, err or "驱动安装失败（临时文件已清理）"
+        return code if code != 0 else -1, err or "驱动操作失败（临时文件已清理）"
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -313,21 +314,105 @@ def install_driver() -> str:
     return text or ("安装失败（code=%s）" % code)
 
 
-def remove_driver() -> str:
-    if not driver_files_ok():
-        return "内置驱动文件缺失"
+def _parse_pnputil_residuals(devices_text: str, drivers_text: str) -> tuple[list[str], list[str]]:
+    """从 pnputil 输出中提取 Parsec 设备实例和 OEM 驱动包。"""
+    devices = []
+    for block in re.split(r"\r?\n\s*\r?\n", devices_text or ""):
+        low = block.lower()
+        if "parsec" not in low or "display" not in low:
+            continue
+        m = re.search(r"(?im)^\s*(?:Instance ID|设备实例 ID|设备实例ID|实例 ID|实例ID)\s*:\s*(.+?)\s*$", block)
+        if m:
+            devices.append(m.group(1).strip())
+
+    packages = []
+    for block in re.split(r"\r?\n\s*\r?\n", drivers_text or ""):
+        low = block.lower()
+        if "mm.inf" not in low or "parsec" not in low:
+            continue
+        m = re.search(r"(?im)^\s*(?:Published Name|发布名称)\s*:\s*(oem\d+\.inf)\s*$", block)
+        if m:
+            packages.append(m.group(1).strip())
+    return sorted(set(devices)), sorted(set(packages))
+
+
+def _enumerate_residuals() -> tuple[list[str], list[str], str]:
+    try:
+        code, devices_text = _run_hidden(["pnputil", "/enum-devices", "/class", "Display"], timeout=30)
+        code2, drivers_text = _run_hidden(["pnputil", "/enum-drivers", "/class", "Display"], timeout=30)
+        devices, packages = _parse_pnputil_residuals(devices_text, drivers_text)
+        errors = []
+        if code != 0:
+            errors.append(devices_text or "枚举显示设备失败（code=%s）" % code)
+        if code2 != 0:
+            errors.append(drivers_text or "枚举显示驱动失败（code=%s）" % code2)
+        return devices, packages, "；".join(x for x in errors if x)
+    except Exception as exc:
+        return [], [], str(exc)
+
+
+def residual_info() -> dict:
+    devices, packages, error = _enumerate_residuals()
+    return {"devices": devices, "packages": packages,
+            "installed": driver_installed(), "active": active_count(), "error": error}
+
+
+def _residual_clean(info: dict) -> bool:
+    return (not info.get("devices") and not info.get("packages")
+            and not info.get("installed") and not info.get("active")
+            and not info.get("error"))
+
+
+def cleanup_driver() -> str:
+    """停止虚拟屏并清理 Parsec 设备节点、驱动服务和 OEM 驱动包。"""
+    try:
+        ensure_off(wait_ms=1200)
+    except Exception:
+        pass
+
     d = driver_dir()
-    nef = str(d / "nefconw.exe")
-    inf = str(d / "driver" / "mm.inf")
-    cmds = [
-        [nef, "--remove-device-node", "--hardware-id", HWID, "--class-guid", CLASS_GUID],
-        [nef, "--uninstall-driver", "--inf-path", inf],
-    ]
-    code, text = _run_driver_commands(cmds, "uninstall")
-    if code == 0:
-        log("Parsec VDD 驱动已卸载")
+    nef_path = d / "nefconw.exe"
+    inf_path = d / "driver" / "mm.inf"
+    before = residual_info()
+    cmds = []
+    if (before.get("devices") or before.get("installed")) and nef_path.exists():
+        cmds.append([str(nef_path), "--remove-device-node", "--hardware-id", HWID,
+                     "--class-guid", CLASS_GUID])
+    if before.get("installed") and inf_path.exists():
+        cmds.append([str(nef_path), "--uninstall-driver", "--inf-path", str(inf_path)])
+    for instance in before.get("devices") or []:
+        cmds.append(["pnputil", "/remove-device", instance, "/force"])
+    for package in before.get("packages") or []:
+        cmds.append(["pnputil", "/delete-driver", package, "/uninstall", "/force"])
+
+    if not cmds:
+        return "" if _residual_clean(before) else (before.get("error") or "检测到未识别的 Parsec 残留")
+
+    code, text = _run_driver_commands(cmds, "cleanup")
+    time.sleep(0.3)
+    after = residual_info()
+    if _residual_clean(after):
+        log("Parsec VDD 驱动及残留已清理 code=%s" % code)
         return ""
-    return text or ("卸载失败（code=%s）" % code)
+    bits = []
+    if after.get("devices"):
+        bits.append("设备 %d 个" % len(after["devices"]))
+    if after.get("packages"):
+        bits.append("驱动包 %d 个" % len(after["packages"]))
+    if after.get("installed"):
+        bits.append("设备接口仍存在")
+    if after.get("active"):
+        bits.append("活动显示器 %d 块" % after["active"])
+    return "清理未完成：%s%s" % ("、".join(bits) or "未知残留",
+                               ("；" + text) if text else "")
+
+
+def remove_driver() -> str:
+    return cleanup_driver()
+
+
+def cleanup_residual() -> str:
+    return cleanup_driver()
 
 
 # ---------------------------------------------------------------- 控制器

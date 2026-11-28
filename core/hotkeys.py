@@ -30,13 +30,26 @@ _NAMED = {
 }
 
 
-def parse_hotkey(text: str) -> tuple[int, int] | None:
+_MODIFIER_VKS = {
+    "ctrl": 0x11, "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B, "meta": 0x5B,
+}
+
+
+def parse_hotkey(text: str, *, allow_modifier_only: bool = False) -> tuple[int, int] | None:
     text = (text or "").strip().lower().replace(" ", "")
     if not text:
         return None
+    parts = text.split("+")
+    if allow_modifier_only and len(parts) == 1 and parts[0] in _MODIFIER_VKS:
+        # 事件编辑器和规则按键动作允许单独按下 Ctrl / Alt / Shift / Win。
+        # 返回零修饰位，避免调用方把这个键既当修饰键又当主键。
+        return 0, _MODIFIER_VKS[parts[0]]
     mods = 0
     vk = None
-    for part in text.split("+"):
+    for part in parts:
         if part in ("ctrl", "control"):
             mods |= MOD_CONTROL
         elif part == "alt":

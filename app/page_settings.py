@@ -97,9 +97,10 @@ class SettingsPageMixin:
         row.pack(fill="x", pady=(4, 0))
         self._btn(row, "安装驱动", self._install_driver, width=84,
                   color=theme.CARD2).pack(side="left")
-        self._btn(row, "卸载驱动", self._uninstall_driver, width=84).pack(side="left", padx=6)
-        self._btn(row, "刷新状态", self._refresh_parsec_status, width=84).pack(side="left")
-        self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left", padx=6)
+        self._btn(row, "卸载并清理", self._uninstall_driver, width=96).pack(side="left", padx=6)
+        self._btn(row, "清理残留", self._cleanup_parsec_residual, width=84).pack(side="left")
+        self._btn(row, "刷新状态", self._refresh_parsec_status, width=84).pack(side="left", padx=6)
+        self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left")
         label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
             anchor="w", pady=(8, 0))
         label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
@@ -292,11 +293,14 @@ class SettingsPageMixin:
             self._toast("虚拟屏已启动，监控区域现在有独立画面", "ok")
         elif kind == "install":
             self._toast("Parsec 虚拟屏驱动安装完成", "ok")
+        elif kind in ("uninstall", "cleanup"):
+            self._toast("Parsec VDD 驱动及残留已清理", "ok")
 
     def _refresh_parsec_status(self):
         try:
             from core import vdisplay_parsec as vp
             st = vp.status()
+            residual = vp.residual_info()
             if st.get("enabled") and st.get("active", 0) > 0:
                 text = "状态：虚拟屏运行中 · 当前 %d 块 · 心跳 50ms" % st.get("active", 0)
                 color = theme.OK
@@ -306,6 +310,14 @@ class SettingsPageMixin:
             elif st.get("installed"):
                 text = "状态：驱动已安装 · 未启用"
                 color = theme.MUTED
+            elif residual.get("error"):
+                text = "状态：残留检测失败：%s" % residual.get("error")
+                color = theme.WARN
+            elif residual.get("devices") or residual.get("packages"):
+                text = ("状态：检测到 Parsec 残留 · 设备 %d 个 · 驱动包 %d 个"
+                        % (len(residual.get("devices") or []),
+                           len(residual.get("packages") or [])))
+                color = theme.WARN
             else:
                 text = "状态：驱动未安装（启用时会自动安装）"
                 color = theme.MUTED
@@ -336,7 +348,7 @@ class SettingsPageMixin:
 
     def _uninstall_driver(self):
         from tkinter import messagebox
-        if not messagebox.askyesno("卸载驱动", "将停止虚拟屏并卸载驱动。\n"
+        if not messagebox.askyesno("卸载并清理", "将停止虚拟屏，卸载驱动并清理 Parsec 残留。\n"
                                               "卸载后「虚拟屏保活」不可用，是否继续？"):
             return
         self.parsec_var.set(False)
@@ -345,11 +357,27 @@ class SettingsPageMixin:
 
         def work():
             from core import vdisplay_parsec as vp
-            try:
-                vp.ensure_off()
-            except Exception:
-                pass
-            err = vp.remove_driver()
+            err = vp.cleanup_driver()
             self.ui_queue.put(("vdd", "uninstall", err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cleanup_parsec_residual(self):
+        from tkinter import messagebox
+        if not messagebox.askyesno(
+                "清理 Parsec 残留",
+                "将停止虚拟屏，并删除 Parsec 设备节点、驱动服务和 OEM 驱动包。\n"
+                "不会影响 NVIDIA / Intel / 远控软件等其他显示设备，是否继续？"):
+            return
+        self.parsec_var.set(False)
+        self.cfg.set("vdisplay_parsec", False)
+        self.cfg.save()
+        self.parsec_status.configure(text="状态：正在清理 Parsec 残留，请在 UAC 窗口点「是」…",
+                                     text_color=theme.WARN)
+
+        def work():
+            from core import vdisplay_parsec as vp
+            err = vp.cleanup_residual()
+            self.ui_queue.put(("vdd", "cleanup", err))
 
         threading.Thread(target=work, daemon=True).start()

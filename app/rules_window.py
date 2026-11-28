@@ -65,7 +65,7 @@ FIELD_TIPS = {
     "interval_ms": "多次执行之间的间隔（ms）",
     "amount": "滚轮滚动格数",
     "delay_ms": "动作前延迟（ms）",
-    "clicks": "点击次数",
+    "clicks": "单个点击动作的点击次数；是否继续监控由运行模式决定",
     "ms": "等待时长（ms）",
     "text": "要输入或通知的文本",
     "anchor_x": "脚本锚点 X 坐标",
@@ -694,7 +694,7 @@ class RuleDialog(ctk.CTkToplevel):
         self.fires_var = tk.StringVar(value=str(self.rule.get("fires_per_present", 1)))
         e_fires = entry(bar, width=44, textvariable=self.fires_var)
         e_fires.pack(side="left")
-        Tooltip(e_fires, "每次出现执行次数：0=不限制，1=一次，N=最多N次")
+        Tooltip(e_fires, "每次出现执行动作的次数：0=不限，1=一次，N=最多N次；不会决定脚本节点是否结束")
         self.actions_scroll = AutoScrollFrame(act_card.body, height=240)
         self.actions_scroll.pack(fill="both", expand=True)
         self._refresh_actions()
@@ -1186,16 +1186,19 @@ class RulesWindow(ctk.CTkToplevel):
         label(grid, "0=不限", 9).grid(row=1, column=4, sticky="w")
         label(grid, "运行模式", 10, theme.MUTED).grid(row=1, column=5, sticky="w", padx=(10, 0))
         self.run_var = tk.StringVar(value=RUN_REV.get(self.group.get("run_mode", "continuous"), "持续运行"))
-        ctk.CTkOptionMenu(grid, variable=self.run_var, values=list(RUN_DISP.keys()),
-                          width=110, height=28, fg_color=theme.CARD2,
-                          button_color=theme.LINE).grid(row=1, column=6, padx=6)
+        run_menu = ctk.CTkOptionMenu(grid, variable=self.run_var, values=list(RUN_DISP.keys()),
+                                     width=110, height=28, fg_color=theme.CARD2,
+                                     button_color=theme.LINE)
+        run_menu.grid(row=1, column=6, padx=6)
+        Tooltip(run_menu, "执行一次：首次命中执行后结束；持续运行：直到超时或手动停止")
         label(grid, "超时(ms)", 10, theme.MUTED).grid(row=1, column=7, sticky="w", padx=(10, 0))
         self.timeout_var = tk.StringVar(value=str(self.group.get("timeout_ms", 0)))
         entry(grid, width=80, textvariable=self.timeout_var).grid(row=1, column=8, padx=6)
         self.stop_var = tk.BooleanVar(value=bool(self.group.get("stop_on_match", False)))
-        ctk.CTkSwitch(grid, text="命中一次后停止", variable=self.stop_var,
-                      font=(theme.FONT, theme.fs(10)), progress_color=theme.ACCENT).grid(
-            row=1, column=9, padx=(10, 0))
+        stop_sw = ctk.CTkSwitch(grid, text="命中一次后停止", variable=self.stop_var,
+                                font=(theme.FONT, theme.fs(10)), progress_color=theme.ACCENT)
+        stop_sw.grid(row=1, column=9, padx=(10, 0))
+        Tooltip(stop_sw, "首次命中执行动作后立即结束；与运行模式“执行一次”等效")
         label(grid, "组宽限ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
         self.grace_var = tk.StringVar(value=str(self.group.get("grace_ms", 600)))
         entry(grid, width=70, textvariable=self.grace_var).grid(row=1, column=11, padx=6)

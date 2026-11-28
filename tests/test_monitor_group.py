@@ -16,7 +16,7 @@ import numpy as np
 import core.monitor_rules as mr
 from core.monitor_rules import MonitorEngine
 from core.player import Player
-from core.screen import TemplateMatcher, save_png
+from core.screen import MatchResult, TemplateMatcher, save_png
 
 
 def make_frame():
@@ -164,6 +164,48 @@ def test_require_absence():
     return "no repeat while present"
 
 
+def _run_timeline(absent_ms, score_at, duration=0.9):
+    tmp = Path(tempfile.mkdtemp(prefix="wiz_mr_"))
+    a, b = make_templates(tmp)
+    move = [{"type": "move", "position": "center"}]
+    g = base_group(a, b, move, move, max_actions=1, run_mode="continuous")
+    g["rules"] = g["rules"][:1]
+    g["rules"][0]["absent_ms"] = absent_ms
+    g["timeout_ms"] = 0
+    moves = []
+    p = make_player(moves)
+    stop = threading.Event()
+    started = time.perf_counter()
+    old_grab = mr.grab
+    old_match = mr.match_rule
+    mr.grab = lambda region: object()
+    mr.match_rule = lambda matcher, frame, region, rule, origin=(0, 0): MatchResult(
+        score=score_at(time.perf_counter() - started), x=10, y=10, w=8, h=8)
+    try:
+        t = threading.Thread(target=lambda: MonitorEngine(TemplateMatcher()).run(
+            g, p, tmp, stop, threading.Event(), lambda *x: None), daemon=True)
+        t.start()
+        time.sleep(duration)
+        stop.set()
+        t.join(timeout=2)
+    finally:
+        mr.grab = old_grab
+        mr.match_rule = old_match
+    return moves
+
+
+def test_absent_grace_preserves_fires():
+    moves = _run_timeline(500, lambda e: 1.0 if e < 0.18 or e >= 0.28 else 0.0)
+    assert len(moves) == 1, moves
+    return "transient miss keeps one-shot state"
+
+
+def test_absent_window_resets_fires():
+    moves = _run_timeline(120, lambda e: 1.0 if e < 0.18 or e >= 0.42 else 0.0)
+    assert len(moves) == 2, moves
+    return "absence beyond window rearms rule"
+
+
 
 
 def test_action_variants_dryrun():
@@ -243,6 +285,7 @@ def test_all_link_no_repeat():
 
 def main():
     tests = [test_order, test_two_actions, test_exclusive, test_all_link, test_require_absence,
+             test_absent_grace_preserves_fires, test_absent_window_resets_fires,
              test_action_variants_dryrun, test_player_monitor_group, test_all_link_no_repeat]
     failed = 0
     for fn in tests:

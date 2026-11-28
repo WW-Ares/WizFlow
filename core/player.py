@@ -562,7 +562,7 @@ class Player:
         combo = (combo or "").strip()
         if not combo:
             return True
-        parsed = parse_hotkey(combo)
+        parsed = parse_hotkey(combo, allow_modifier_only=True)
         if not parsed:
             self.on_status("无效按键: %s" % combo, None)
             return True

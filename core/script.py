@@ -259,11 +259,12 @@ def describe_event(ev: dict) -> dict:
         return out
     if typ == "monitor_group":
         out.update(kind="监控组", action=str(ev.get("name", "多图标监控")),
-                   params="%d 条规则 · %s · %dms"
+                   params="%d 条规则 · %s · %dms · %s"
                           % (len(ev.get("rules") or []),
                              {"any": "任一命中", "all": "全部命中",
                               "exclusive": "互斥", "sequence": "顺序"}.get(str(ev.get("match_mode", "any")), "任一命中"),
-                             int(ev.get("poll_ms", 150) or 150)))
+                             int(ev.get("poll_ms", 150) or 150),
+                             "执行一次" if str(ev.get("run_mode", "continuous")) == "once" else "持续运行"))
         return out
     if typ == "wait":
         out.update(kind="等待", action="等待", params="%d 毫秒" % int(ev.get("ms", 0) or 0))
