@@ -209,7 +209,7 @@ class SettingsPageMixin:
         body = ctk.CTkFrame(about.body, fg_color="transparent")
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, minsize=220)
+        body.grid_columnconfigure(1, minsize=250)
         body.grid_rowconfigure(0, weight=1)
 
         left = ctk.CTkFrame(body, fg_color="transparent")
@@ -243,7 +243,7 @@ class SettingsPageMixin:
             8, theme.MUTED, anchor="w", justify="left", wraplength=840,
         ).pack(anchor="w", pady=(4, 0))
 
-        info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=220)
+        info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=250)
         info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
         info.grid_columnconfigure(0, weight=1)
         info_rows = (
@@ -252,17 +252,17 @@ class SettingsPageMixin:
             "运行方式　本地离线",
         )
         for row, text in enumerate(info_rows):
-            ctk.CTkLabel(info, text=text, font=(theme.FONT, theme.fs(8)),
+            ctk.CTkLabel(info, text=text, font=(theme.FONT, theme.fs(9)),
                          text_color=theme.MUTED).grid(row=row, column=0, sticky="w",
                                                      padx=12, pady=(7 if row == 0 else 2, 1))
         ctk.CTkButton(info, text="开源协议　GPL-2.0", height=22, fg_color="transparent",
                       hover_color=theme.CARD2, text_color=theme.MUTED, anchor="w",
-                      font=(theme.FONT, theme.fs(8)),
+                      font=(theme.FONT, theme.fs(9)),
                       command=self._open_license).grid(
             row=3, column=0, sticky="ew", padx=6, pady=(1, 1))
-        ctk.CTkButton(info, text="项目主页", height=28, fg_color=theme.ACCENT,
+        ctk.CTkButton(info, text="项目主页", height=30, fg_color=theme.ACCENT,
                       hover_color=theme.ACCENT2, text_color="#04121f",
-                      font=(theme.FONT, theme.fs(9), "bold"),
+                      font=(theme.FONT, theme.fs(10), "bold"),
                       command=self._open_project).grid(
             row=4, column=0, sticky="ew", padx=10, pady=(6, 8))
 
