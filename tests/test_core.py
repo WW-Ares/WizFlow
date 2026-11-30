@@ -491,6 +491,37 @@ def test_template_matcher_scale_memory_and_cooldown():
     return "remembered scale, 3s full-scan cap, never-hit and frame-reset ok"
 
 
+def test_template_matcher_caches_scaled_template():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_cache_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    scaled = cv2.resize(tpl, None, fx=0.85, fy=0.85, interpolation=cv2.INTER_AREA)
+    hit_frame = _place_pattern(np.full((280, 460, 3), (11, 17, 23), np.uint8),
+                               scaled, 150, 100)
+    blank = np.full((280, 460, 3), (11, 17, 23), np.uint8)
+    matcher = TemplateMatcher()
+    first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
+    assert first.score >= 0.98, first
+
+    original_resize = cv2.resize
+    original_clock = screen.time.monotonic
+    resizes = []
+    screen.time.monotonic = lambda: 100.0
+    def counted_resize(*args, **kwargs):
+        resizes.append(1)
+        return original_resize(*args, **kwargs)
+    cv2.resize = counted_resize
+    try:
+        for _ in range(5):
+            matcher.find(blank, str(tpl_path), 0.98, True)
+    finally:
+        cv2.resize = original_resize
+        screen.time.monotonic = original_clock
+    assert resizes == [], "scaled templates resized %d times" % len(resizes)
+    return "scaled template cached across 5 repeated searches"
+
+
 def test_template_matcher_local_recheck_fallback():
     tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_local_"))
     tpl = _synthetic_pattern()
@@ -1326,6 +1357,7 @@ def main():
              test_template_matcher_scale_priority_and_early_exit,
              test_template_matcher_local_recheck_fast_path,
              test_template_matcher_local_recheck_fallback,
+             test_template_matcher_caches_scaled_template,
              test_template_matcher_scale_memory_and_cooldown,
              test_preview_conversion,
              test_event_describe, test_wait_and_script_node, test_parsec_bundle,

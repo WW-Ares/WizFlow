@@ -126,6 +126,9 @@ class TemplateMatcher:
 
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, np.ndarray]] = {}
+        self._scaled_cache: dict[tuple[str, float, float],
+                                 tuple[np.ndarray, float, bool]] = {}
+        self._template_version: dict[str, float] = {}
         self._lock = threading.Lock()
         self._hits: dict[tuple[str, float], tuple[int, int, int, int, float]] = {}
         self._last_hit_scale: dict[str, float] = {}
@@ -141,6 +144,7 @@ class TemplateMatcher:
         with self._lock:
             hit = self._cache.get(key)
             if hit and hit[0] == mtime:
+                self._template_version[key] = mtime
                 return hit[1]
         img = load_image(p)
         if img is None:
@@ -148,30 +152,52 @@ class TemplateMatcher:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         with self._lock:
             self._cache[key] = (mtime, gray)
+            self._template_version[key] = mtime
         return gray
 
     @staticmethod
     def _scale_key(scale: float) -> float:
         return round(float(scale), 3)
 
-    def _scaled_template(self, tpl: np.ndarray, _key: str, scale: float,
-                         frame_w: int, frame_h: int) -> np.ndarray | None:
-        if scale == 1.0:
-            return tpl
-        th, tw = tpl.shape[:2]
-        nw, nh = int(round(tw * scale)), int(round(th * scale))
-        if nw < 4 or nh < 4 or nw > frame_w or nh > frame_h:
+    def _scaled_template(self, tpl: np.ndarray, key: str, scale: float,
+                         frame_w: int, frame_h: int
+                         ) -> tuple[np.ndarray, float, bool] | None:
+        sc = self._scale_key(scale)
+        with self._lock:
+            version = self._template_version.get(key, 0.0)
+            cached = self._scaled_cache.get((key, version, sc))
+        if cached is not None:
+            cur, _std, flat = cached
+            if cur.shape[0] > frame_h or cur.shape[1] > frame_w:
+                return None
+            return cached
+        if sc == 1.0:
+            cur = tpl
+        else:
+            th, tw = tpl.shape[:2]
+            nw, nh = int(round(tw * sc)), int(round(th * sc))
+            if nw < 4 or nh < 4 or nw > frame_w or nh > frame_h:
+                return None
+            cur = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+        if cur.shape[0] > frame_h or cur.shape[1] > frame_w:
             return None
-        return cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+        std = float(cur.std())
+        result = (cur, std, std < 1e-3)
+        with self._lock:
+            self._scaled_cache[(key, version, sc)] = result
+        return result
 
     def _match_region(self, gray: np.ndarray, tpl: np.ndarray, key: str,
                       scale: float, offset_x: int = 0,
                       offset_y: int = 0) -> MatchResult | None:
         gh, gw = gray.shape[:2]
-        cur = self._scaled_template(tpl, key, scale, gw, gh)
-        if cur is None or cur.shape[0] > gh or cur.shape[1] > gw:
+        cached = self._scaled_template(tpl, key, scale, gw, gh)
+        if cached is None:
             return None
-        if float(cur.std()) < 1e-3:
+        cur, std, flat = cached
+        if cur.shape[0] > gh or cur.shape[1] > gw:
+            return None
+        if flat:
             # 纯色模板在 TM_CCOEFF_NORMED 下分母为 0，会恒等 1.0，改用平方差
             res = cv2.matchTemplate(gray, cur, cv2.TM_SQDIFF_NORMED)
             mn, _mx, minloc, _maxloc = cv2.minMaxLoc(res)
