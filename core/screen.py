@@ -122,12 +122,14 @@ class TemplateMatcher:
     """带缩放的灰度模板匹配。模板很小、区域不大时速度足够。"""
 
     _LOCAL_MARGIN = 16
+    _FULL_SCAN_INTERVAL = 3.0
 
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, np.ndarray]] = {}
         self._lock = threading.Lock()
         self._hits: dict[tuple[str, float], tuple[int, int, int, int, float]] = {}
         self._last_hit_scale: dict[str, float] = {}
+        self._last_full_scan: dict[str, float] = {}
         self._frame_shape: tuple[int, int] | None = None
 
     def _template(self, path: str) -> np.ndarray | None:
@@ -229,6 +231,7 @@ class TemplateMatcher:
                 self._frame_shape = shape
                 self._hits.clear()
                 self._last_hit_scale.clear()
+                self._last_full_scan.clear()
 
         key = str(Path(template_path).resolve())
         local = self._local_recheck(gray, tpl, key, threshold, multiscale)
@@ -237,10 +240,20 @@ class TemplateMatcher:
 
         scales = [1.0]
         if multiscale:
-            lo, hi = scale_range
-            n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
-            candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
-            scales = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
+            now = time.monotonic()
+            with self._lock:
+                remembered = self._last_hit_scale.get(key)
+                last_full = self._last_full_scan.get(key)
+            if (remembered is None or last_full is None
+                    or now - last_full >= self._FULL_SCAN_INTERVAL):
+                lo, hi = scale_range
+                n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
+                candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
+                scales = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
+                with self._lock:
+                    self._last_full_scan[key] = now
+            else:
+                scales = [remembered]
 
         best = MatchResult()
         for sc in scales:
