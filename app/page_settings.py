@@ -221,11 +221,10 @@ class SettingsPageMixin:
 
         native_label(
             left,
-            "WizFlow 是一款本地运行的 Windows 工作流自动化工具。通过键鼠录制回放、"
-            "图像识别与区域监控，把表单录入、状态巡检、批量操作和固定点击流程串成"
-            "可重复执行的脚本；脚本、图标和配置均保存在本机。适合办公录入、界面巡检、"
-            "游戏日常和固定流程演示。",
-            9, theme.TEXT, anchor="w", justify="left", wraplength=720,
+            "　　WizFlow 是一款本地运行的 Windows 工作流自动化工具。\n"
+            "通过键鼠录制、图像识别和区域监控，把表单录入、状态巡检、批量操作及固定流程串成可重复执行的脚本。\n"
+            "脚本、图标和配置均保存在本机，无需云端账号。",
+            9, theme.TEXT, anchor="w", justify="left", wraplength=1000,
         ).pack(anchor="w", pady=(8, 3))
 
         tags = ctk.CTkFrame(left, fg_color="transparent")
@@ -237,6 +236,12 @@ class SettingsPageMixin:
                 fg_color=theme.CARD2, text_color=theme.TEXT,
                 font=(theme.FONT, theme.fs(10)), padx=9,
             ).grid(row=0, column=i, sticky="w", padx=(0, 5), pady=3)
+
+        native_label(
+            left,
+            "适用人群：办公与后台操作人员、测试与演示人员、自动化爱好者、游戏日常用户",
+            8, theme.MUTED, anchor="w", justify="left", wraplength=840,
+        ).pack(anchor="w", pady=(4, 0))
 
         info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=220)
         info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
