@@ -1580,6 +1580,16 @@ def test_adaptive_poll_and_multiscale_defaults():
     return "adaptive backoff + multiscale default ok"
 
 
+def test_native_label_pixel_font():
+    from unittest.mock import patch
+    import app.widgets as widgets
+    with patch.object(widgets.tk, "Label") as mocked:
+        widgets.native_label(None, "settings", 9)
+    font = mocked.call_args.kwargs["font"]
+    assert font == (widgets.theme.FONT, -widgets.theme.fs(9)), font
+    return "native Label uses pixel font size"
+
+
 def main():
     tests = [test_hotkey_parse,
              test_recorder_events, test_keepalive_integrated,
@@ -1606,7 +1616,8 @@ def main():
              test_single_instance_activation_event, test_player_trace_callback,
              test_execution_policy_defaults, test_hud_trace_format,
              test_control_char_key_names, test_script_node_recursion_guard,
-             test_monitor_error_stops_player, test_adaptive_poll_and_multiscale_defaults]
+             test_monitor_error_stops_player, test_adaptive_poll_and_multiscale_defaults,
+             test_native_label_pixel_font]
     failed = 0
     for fn in tests:
         try:
