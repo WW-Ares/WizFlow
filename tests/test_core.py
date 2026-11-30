@@ -412,6 +412,32 @@ def test_template_matcher_scale_priority_and_early_exit():
     return "1.0 first + threshold early exit: 1 matchTemplate call"
 
 
+def test_template_matcher_local_recheck_fast_path():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_local_hit_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    frame = _place_pattern(np.full((260, 380, 3), (11, 17, 23), np.uint8), tpl, 140, 90)
+    matcher = TemplateMatcher()
+    first = matcher.find(frame, str(tpl_path), 0.85, True)
+    assert first.score >= 0.85 and abs(first.x - 140) <= 2, first
+
+    original = cv2.matchTemplate
+    regions = []
+    def counted(image, template, *args, **kwargs):
+        regions.append(tuple(image.shape[:2]))
+        return original(image, template, *args, **kwargs)
+    cv2.matchTemplate = counted
+    try:
+        second = matcher.find(frame, str(tpl_path), 0.85, True)
+    finally:
+        cv2.matchTemplate = original
+
+    assert second.score >= 0.85 and abs(second.x - 140) <= 2, second
+    assert regions == [(92, 112)], regions
+    return "local recheck used 92x112 window and returned global coordinates"
+
+
 def test_template_matcher_local_recheck_fallback():
     tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_local_"))
     tpl = _synthetic_pattern()
@@ -1245,6 +1271,7 @@ def main():
              test_recorder_events, test_monitor_run_script_sync, test_keepalive_integrated,
              test_crop_match, test_template_matcher_synthetic_parity,
              test_template_matcher_scale_priority_and_early_exit,
+             test_template_matcher_local_recheck_fast_path,
              test_template_matcher_local_recheck_fallback,
              test_preview_conversion,
              test_event_describe, test_wait_and_script_node, test_parsec_bundle,

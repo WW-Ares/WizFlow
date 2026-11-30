@@ -121,9 +121,14 @@ class MatchResult:
 class TemplateMatcher:
     """带缩放的灰度模板匹配。模板很小、区域不大时速度足够。"""
 
+    _LOCAL_MARGIN = 16
+
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, np.ndarray]] = {}
         self._lock = threading.Lock()
+        self._hits: dict[tuple[str, float], tuple[int, int, int, int, float]] = {}
+        self._last_hit_scale: dict[str, float] = {}
+        self._frame_shape: tuple[int, int] | None = None
 
     def _template(self, path: str) -> np.ndarray | None:
         p = Path(path)
@@ -143,6 +148,69 @@ class TemplateMatcher:
             self._cache[key] = (mtime, gray)
         return gray
 
+    @staticmethod
+    def _scale_key(scale: float) -> float:
+        return round(float(scale), 3)
+
+    def _scaled_template(self, tpl: np.ndarray, _key: str, scale: float,
+                         frame_w: int, frame_h: int) -> np.ndarray | None:
+        if scale == 1.0:
+            return tpl
+        th, tw = tpl.shape[:2]
+        nw, nh = int(round(tw * scale)), int(round(th * scale))
+        if nw < 4 or nh < 4 or nw > frame_w or nh > frame_h:
+            return None
+        return cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+
+    def _match_region(self, gray: np.ndarray, tpl: np.ndarray, key: str,
+                      scale: float, offset_x: int = 0,
+                      offset_y: int = 0) -> MatchResult | None:
+        gh, gw = gray.shape[:2]
+        cur = self._scaled_template(tpl, key, scale, gw, gh)
+        if cur is None or cur.shape[0] > gh or cur.shape[1] > gw:
+            return None
+        if float(cur.std()) < 1e-3:
+            # 纯色模板在 TM_CCOEFF_NORMED 下分母为 0，会恒等 1.0，改用平方差
+            res = cv2.matchTemplate(gray, cur, cv2.TM_SQDIFF_NORMED)
+            mn, _mx, minloc, _maxloc = cv2.minMaxLoc(res)
+            mx = max(0.0, 1.0 - float(mn))
+            maxloc = minloc
+        else:
+            res = cv2.matchTemplate(gray, cur, cv2.TM_CCOEFF_NORMED)
+            _min, mx, _minloc, maxloc = cv2.minMaxLoc(res)
+        if not np.isfinite(mx):
+            return None
+        return MatchResult(float(mx), int(maxloc[0]) + int(offset_x),
+                           int(maxloc[1]) + int(offset_y),
+                           int(cur.shape[1]), int(cur.shape[0]), float(scale))
+
+    def _remember_hit(self, key: str, hit: MatchResult) -> None:
+        with self._lock:
+            sc = self._scale_key(hit.scale)
+            self._hits[(key, sc)] = (hit.x, hit.y, hit.w, hit.h, hit.score)
+            self._last_hit_scale[key] = sc
+
+    def _local_recheck(self, gray: np.ndarray, tpl: np.ndarray, key: str,
+                       threshold: float, multiscale: bool) -> MatchResult | None:
+        with self._lock:
+            scale = self._last_hit_scale.get(key)
+            hit = self._hits.get((key, scale)) if scale is not None else None
+        if hit is None or (not multiscale and scale != 1.0):
+            return None
+        x, y, w, h, _score = hit
+        gh, gw = gray.shape[:2]
+        x0 = max(0, x - self._LOCAL_MARGIN)
+        y0 = max(0, y - self._LOCAL_MARGIN)
+        x1 = min(gw, x + w + self._LOCAL_MARGIN)
+        y1 = min(gh, y + h + self._LOCAL_MARGIN)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        found = self._match_region(gray[y0:y1, x0:x1], tpl, key,
+                                   float(scale), x0, y0)
+        if found is not None and found.score >= threshold:
+            return found
+        return None
+
     def find(self, frame_bgr: np.ndarray, template_path: str,
              threshold: float = 0.85, multiscale: bool = True,
              scale_range=(0.55, 1.45), scale_step: float = 0.1) -> MatchResult:
@@ -155,7 +223,18 @@ class TemplateMatcher:
         if th < 4 or tw < 4 or th > gh or tw > gw:
             return MatchResult()
 
-        best = MatchResult()
+        shape = (gh, gw)
+        with self._lock:
+            if self._frame_shape != shape:
+                self._frame_shape = shape
+                self._hits.clear()
+                self._last_hit_scale.clear()
+
+        key = str(Path(template_path).resolve())
+        local = self._local_recheck(gray, tpl, key, threshold, multiscale)
+        if local is not None:
+            return local
+
         scales = [1.0]
         if multiscale:
             lo, hi = scale_range
@@ -163,32 +242,17 @@ class TemplateMatcher:
             candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
             scales = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
 
+        best = MatchResult()
         for sc in scales:
-            if sc == 1.0:
-                cur = tpl
-            else:
-                nw, nh = int(round(tw * sc)), int(round(th * sc))
-                if nw < 4 or nh < 4 or nw > gw or nh > gh:
-                    continue
-                cur = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
-            if cur.shape[0] > gh or cur.shape[1] > gw:
+            found = self._match_region(gray, tpl, key, sc)
+            if found is None:
                 continue
-            if float(cur.std()) < 1e-3:
-                # 纯色模板在 TM_CCOEFF_NORMED 下分母为 0，会恒等 1.0，改用平方差
-                res = cv2.matchTemplate(gray, cur, cv2.TM_SQDIFF_NORMED)
-                mn, _mx, minloc, _maxloc = cv2.minMaxLoc(res)
-                mx = max(0.0, 1.0 - float(mn))
-                maxloc = minloc
-            else:
-                res = cv2.matchTemplate(gray, cur, cv2.TM_CCOEFF_NORMED)
-                _min, mx, _minloc, maxloc = cv2.minMaxLoc(res)
-            if not np.isfinite(mx):
-                continue
-            if mx > best.score:
-                best = MatchResult(float(mx), int(maxloc[0]), int(maxloc[1]),
-                                   int(cur.shape[1]), int(cur.shape[0]), float(sc))
+            if found.score > best.score:
+                best = found
             if best.score >= threshold or best.score >= 0.995:
                 break
+        if best.score >= threshold:
+            self._remember_hit(key, best)
         return best
 
 
