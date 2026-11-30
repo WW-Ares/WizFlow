@@ -1312,9 +1312,11 @@ class RulesEditorBase(ctk.CTkToplevel):
                       fg_color=theme.PURPLE, text_color="white",
                       command=self._preview_order).pack(side="right", padx=6)
         if self.mode == "node":
-            ctk.CTkButton(bottom, text="应用到步骤", width=150, height=38,
-                          fg_color=theme.ACCENT, text_color="#04121f",
-                          command=self._apply_to_node).pack(side="right", padx=6)
+            self.apply_node_btn = ctk.CTkButton(
+                bottom, text="应用到步骤", width=150, height=38,
+                fg_color=theme.ACCENT, text_color="#04121f",
+                command=self._apply_to_node)
+            self.apply_node_btn.pack(side="right", padx=6)
             ctk.CTkButton(bottom, text="取消", width=80, height=38, fg_color=theme.CARD2,
                           hover_color=theme.LINE, command=self._close_window).pack(side="right")
         else:
@@ -1376,10 +1378,20 @@ class RulesEditorBase(ctk.CTkToplevel):
         for w in list(box.winfo_children()):
             w.destroy()
         rules = list(self.group["rules"])
+        if hasattr(self, "apply_node_btn"):
+            self.apply_node_btn.configure(state="normal" if rules else "disabled")
         if not rules:
-            label(box, "还没有规则，点「添加规则」", 10, theme.MUTED).pack(
-                anchor="w", padx=8, pady=8)
-            self.rule_hint.configure(text="0 条规则")
+            empty = ctk.CTkFrame(box, fg_color=theme.CARD, corner_radius=10)
+            empty.pack(fill="x", padx=6, pady=8)
+            label(empty, "监控组（多规则）", 12, theme.TEXT, anchor="w").pack(
+                fill="x", padx=12, pady=(10, 2))
+            label(empty, "用于在一个脚本步骤中监控多个图标，并配置触发条件、规则关系和动作。\n"
+                         "只监控一个图标时，请使用「等待图像」。", 9, theme.MUTED,
+                  anchor="w", justify="left", wraplength=430).pack(fill="x", padx=12)
+            ctk.CTkButton(empty, text="+ 添加第一条规则", height=30,
+                          fg_color=theme.ACCENT, text_color="#04121f",
+                          command=self._add_rule).pack(anchor="w", padx=12, pady=10)
+            self.rule_hint.configure(text="0 条规则；至少添加一条规则后应用")
             self.rules_scroll.capture_wheel()
             return
         for i, r in enumerate(rules):
