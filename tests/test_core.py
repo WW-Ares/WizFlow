@@ -31,6 +31,81 @@ def make_frame():
     return frame
 
 
+def _synthetic_pattern():
+    rng = np.random.default_rng(42)
+    tpl = np.full((60, 80, 3), (30, 120, 190), np.uint8)
+    for _ in range(14):
+        x = int(rng.integers(0, 70))
+        y = int(rng.integers(0, 50))
+        w = int(rng.integers(4, 20))
+        h = int(rng.integers(4, 16))
+        color = tuple(int(v) for v in rng.integers(0, 256, 3))
+        cv2.rectangle(tpl, (x, y), (min(79, x + w), min(59, y + h)), color, -1)
+    cv2.circle(tpl, (40, 30), 15, (250, 250, 10), -1)
+    return tpl
+
+
+def _legacy_find(frame, tpl, threshold=0.85, multiscale=True,
+                 scale_range=(0.55, 1.45), scale_step=0.1):
+    """v1.9.7 matcher behavior, kept as an independent parity oracle."""
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    tpl_gray = tpl if tpl.ndim == 2 else cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
+    gh, gw = gray.shape[:2]
+    th, tw = tpl_gray.shape[:2]
+    best = screen.MatchResult()
+    scales = [1.0]
+    if multiscale:
+        lo, hi = scale_range
+        n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
+        scales = sorted({round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0})
+    for sc in scales:
+        if sc == 1.0:
+            cur = tpl_gray
+        else:
+            nw, nh = int(round(tw * sc)), int(round(th * sc))
+            if nw < 4 or nh < 4 or nw > gw or nh > gh:
+                continue
+            cur = cv2.resize(tpl_gray, (nw, nh), interpolation=cv2.INTER_AREA)
+        if cur.shape[0] > gh or cur.shape[1] > gw:
+            continue
+        if float(cur.std()) < 1e-3:
+            res = cv2.matchTemplate(gray, cur, cv2.TM_SQDIFF_NORMED)
+            mn, _mx, minloc, _maxloc = cv2.minMaxLoc(res)
+            mx = max(0.0, 1.0 - float(mn))
+            maxloc = minloc
+        else:
+            res = cv2.matchTemplate(gray, cur, cv2.TM_CCOEFF_NORMED)
+            _min, mx, _minloc, maxloc = cv2.minMaxLoc(res)
+        if not np.isfinite(mx):
+            continue
+        if mx > best.score:
+            best = screen.MatchResult(float(mx), int(maxloc[0]), int(maxloc[1]),
+                                      int(cur.shape[1]), int(cur.shape[0]), float(sc))
+        if best.score >= 0.995:
+            break
+    return best
+
+
+def _place_pattern(frame, tpl, x, y):
+    out = frame.copy()
+    out[y:y + tpl.shape[0], x:x + tpl.shape[1]] = tpl
+    return out
+
+
+def _assert_matcher_parity(frame, tpl_path, tpl, expect_hit=True, score_range=None):
+    old = _legacy_find(frame, tpl)
+    new = TemplateMatcher().find(frame, str(tpl_path), 0.85, True)
+    assert (old.score >= 0.85) == (new.score >= 0.85), (old, new)
+    if expect_hit:
+        assert old.score >= 0.85 and new.score >= 0.85, (old, new)
+        assert abs(old.x - new.x) <= 2 and abs(old.y - new.y) <= 2, (old, new)
+        if score_range is not None:
+            assert score_range[0] <= new.score <= score_range[1], new
+    else:
+        assert old.score < 0.85 and new.score < 0.85, (old, new)
+    return old, new
+
+
 def wait_player(p: Player, timeout=6.0):
     end = time.time() + timeout
     while p.running and time.time() < end:
@@ -271,6 +346,63 @@ def test_crop_match():
     crop = crop_match(pr, prof)
     assert crop is not None and crop.shape[:2] == (31, 41), None if crop is None else crop.shape
     return "crop ok"
+
+
+def test_template_matcher_synthetic_parity():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    background = np.full((260, 380, 3), (11, 17, 23), np.uint8)
+
+    exact = _place_pattern(background, tpl, 140, 90)
+    old, new = _assert_matcher_parity(exact, tpl_path, tpl)
+    assert new.score >= 0.999 and old.score >= 0.999, (old, new)
+    assert abs(new.x - 140) <= 2 and abs(new.y - 90) <= 2, new
+
+    distorted = cv2.GaussianBlur(exact, (3, 3), 0.8)
+    old, new = _assert_matcher_parity(distorted, tpl_path, tpl, score_range=(0.90, 0.97))
+    assert abs(new.x - 140) <= 2 and abs(new.y - 90) <= 2, new
+
+    for scale in (0.85, 1.15):
+        scaled = cv2.resize(tpl, None, fx=scale, fy=scale,
+                            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        frame = _place_pattern(np.full((300, 400, 3), (11, 17, 23), np.uint8),
+                               scaled, 150, 100)
+        old, new = _assert_matcher_parity(frame, tpl_path, tpl)
+        assert abs(new.x - 150) <= 2 and abs(new.y - 100) <= 2, (scale, old, new)
+        assert abs(new.scale - scale) <= 0.051, (scale, old, new)
+
+    _assert_matcher_parity(background, tpl_path, tpl, expect_hit=False)
+
+    matcher = TemplateMatcher()
+    first = matcher.find(exact, str(tpl_path), 0.85, True)
+    assert first.score >= 0.85 and abs(first.x - 140) <= 2, first
+    moved = np.full_like(background, (11, 17, 23))
+    moved[90:150, 190:270] = tpl
+    second = matcher.find(moved, str(tpl_path), 0.85, True)
+    assert second.score >= 0.85 and abs(second.x - 190) <= 2, second
+    gone = matcher.find(background, str(tpl_path), 0.85, True)
+    assert gone.score < 0.85, gone
+    return "exact/distorted/0.85/1.15/miss/move50/disappear parity ok"
+
+
+def test_template_matcher_local_recheck_fallback():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_local_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    background = np.full((280, 460, 3), (11, 17, 23), np.uint8)
+    matcher = TemplateMatcher()
+
+    first = matcher.find(_place_pattern(background, tpl, 50, 100), str(tpl_path), 0.85, True)
+    assert first.score >= 0.85 and abs(first.x - 50) <= 2, first
+
+    # 120px is well outside the remembered 80x60 template plus 16px margins.
+    moved = _place_pattern(background, tpl, 270, 100)
+    second = matcher.find(moved, str(tpl_path), 0.85, True)
+    assert second.score >= 0.85 and abs(second.x - 270) <= 2, second
+    return "local miss falls back to full-frame search ok"
 
 
 def test_preview_conversion():
@@ -1086,7 +1218,8 @@ def main():
     tests = [test_monitor_hit_and_anchor, test_monitor_timeout, test_monitor_click_modes,
              test_monitor_key_action, test_hotkey_parse,
              test_recorder_events, test_monitor_run_script_sync, test_keepalive_integrated,
-             test_crop_match,
+             test_crop_match, test_template_matcher_synthetic_parity,
+             test_template_matcher_local_recheck_fallback,
              test_preview_conversion,
              test_event_describe, test_wait_and_script_node, test_parsec_bundle,
              test_wheel_action, test_wheel_multi_action, test_keygrab_names,
