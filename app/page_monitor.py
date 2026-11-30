@@ -627,23 +627,24 @@ class MonitorPageMixin:
             pass
         style.configure("WF.Treeview", background=theme.BG2, fieldbackground=theme.BG2,
                         foreground=theme.TEXT, rowheight=max(24, theme.fs(12)),
-                        borderwidth=0, relief="flat", font=(theme.FONT, 9),
+                        borderwidth=0, relief="flat", font=(theme.FONT, 10),
                         bordercolor=theme.BG2, lightcolor=theme.BG2, darkcolor=theme.BG2)
         style.configure("WF.Treeview.Heading", background=theme.CARD2, foreground=theme.MUTED,
-                        relief="flat", font=(theme.FONT, 9, "bold"), padding=(4, 3),
+                        relief="flat", font=(theme.FONT, 10, "bold"), padding=(4, 3),
                         bordercolor=theme.CARD2, lightcolor=theme.CARD2, darkcolor=theme.CARD2)
         style.map("WF.Treeview", background=[("selected", "#1d4ed8")],
                   foreground=[("selected", "#ffffff")])
         wrap = tk.Frame(rules.body, bg=theme.BG2)
         wrap.pack(fill="both", expand=True)
         cols = ("name", "status", "actions", "ops")
-        heads = {"name": "规则", "status": "状态", "actions": "命中动作", "ops": "操作"}
-        widths = {"name": 120, "status": 135, "actions": 115, "ops": 42}
+        heads = {"name": "规则", "status": "状态", "actions": "动作", "ops": "⋯"}
+        widths = {"name": 110, "status": 120, "actions": 180, "ops": 30}
         self.rules_tree = ttk.Treeview(wrap, columns=cols, show="headings",
                                        selectmode="browse", height=12, style="WF.Treeview")
         for col in cols:
             self.rules_tree.heading(col, text=heads[col])
-            self.rules_tree.column(col, width=widths[col], minwidth=40,
+            self.rules_tree.column(col, width=widths[col],
+                                   minwidth=28 if col == "ops" else 40,
                                    anchor="center" if col == "ops" else "w",
                                    stretch=col in ("name", "status", "actions"))
         vs = ttk.Scrollbar(wrap, orient="vertical", command=self.rules_tree.yview,
@@ -702,10 +703,15 @@ class MonitorPageMixin:
     def _rule_action_text(self, rule, action_summary):
         acts = rule.get("actions") or []
         miss = rule.get("miss_actions") or []
-        line = "命中：" + ("、".join(action_summary(a) for a in acts[:2]) or "无")
-        if miss:
-            line += " / 消失：" + "、".join(action_summary(a) for a in miss[:1])
-        return line
+        hit_text = "、".join(action_summary(a) for a in acts[:3])
+        miss_text = "、".join(action_summary(a) for a in miss[:2])
+        if hit_text and miss_text:
+            return "命中: %s / 消失: %s" % (hit_text, miss_text)
+        if hit_text:
+            return "命中: %s" % hit_text
+        if miss_text:
+            return "消失: %s" % miss_text
+        return "无"
 
     def _refresh_rules_list(self):
         if not hasattr(self, "rules_tree"):
@@ -727,9 +733,8 @@ class MonitorPageMixin:
             tag = "disabled" if not enabled else ("resident" if resident else "normal")
             self.rules_tree.insert(
                 "", "end", iid=rid,
-                values=("%s %s · P%s" % ("●" if enabled else "○",
-                                         rule.get("name", "规则"), rule.get("priority", 50)),
-                        "— 已停用" if not enabled else ("○ 未常驻" if not resident else "等待检测"),
+                values=("%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 50)),
+                        "已停用" if not enabled else ("未常驻" if not resident else "等待检测"),
                         self._rule_action_text(rule, action_summary),
                         "⋯"),
                 tags=(tag,))
@@ -1171,23 +1176,23 @@ class MonitorPageMixin:
                         continue
                     rule = by_id.get(str(rid))
                     if rule is None or not rule.get("enabled", True):
-                        text = "— 已停用"
+                        text = "已停用"
                         tag = "disabled"
                     elif not rule.get("resident"):
-                        text = "○ 未常驻"
+                        text = "未常驻"
                         tag = "normal"
                     else:
                         st = statuses.get(str(rid))
                         if not st:
-                            text, tag = "○ 未常驻", "normal"
+                            text, tag = "未常驻", "normal"
                         elif st.get("error"):
                             text, tag = "异常：%s" % str(st["error"])[:28], "disabled"
                         elif st.get("present"):
-                            text, tag = ("● 命中 %.2f · %s" % (
+                            text, tag = ("命中 %.2f · %s" % (
                                 float(st.get("score", 0)),
                                 self._fmt_duration(st.get("present_s", 0))), "resident")
                         else:
-                            text, tag = ("● 监控中 %.2f · %s" % (
+                            text, tag = ("监控中 %.2f · %s" % (
                                 float(st.get("score", 0)),
                                 self._fmt_duration(st.get("absent_s", 0))), "resident")
                     tree.set(rid, "status", text)

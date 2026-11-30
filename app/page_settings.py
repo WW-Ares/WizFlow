@@ -206,48 +206,52 @@ class SettingsPageMixin:
     def _build_settings_about_section(self, page):
         about = Card(page, "关于 WizFlow", "项目介绍")
         about.grid(row=2, column=0, sticky="nsew", pady=(2, 0))
+        self._settings_about_card = about
         body = ctk.CTkFrame(about.body, fg_color="transparent")
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, minsize=290)
         body.grid_rowconfigure(0, weight=1)
+        self._settings_about_body = body
 
         left = ctk.CTkFrame(body, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="nsew", padx=(6, 14), pady=2)
+        left.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=2)
 
         native_label(left, "把重复的 Windows 操作，变成可回放的自动化流程。",
                      10, theme.ACCENT, anchor="w", justify="left",
-                     wraplength=720).pack(anchor="w", pady=(1, 0))
+                     wraplength=800).pack(anchor="w", pady=(1, 0))
 
         native_label(
             left,
             "WizFlow 是一款本地运行的 Windows 工作流自动化工具。\n"
             "通过键鼠录制、图像识别和区域监控，把表单录入、状态巡检、批量操作及固定流程串成可重复执行的脚本。\n"
             "脚本、图标和配置均保存在本机，无需云端账号。",
-            9, theme.TEXT, anchor="w", justify="left", wraplength=1000,
+            9, theme.TEXT, anchor="w", justify="left", wraplength=800,
         ).pack(anchor="w", pady=(8, 3))
 
         tags = ctk.CTkFrame(left, fg_color="transparent")
         tags.pack(anchor="w", fill="x", pady=(5, 2))
         for i, text in enumerate(("键鼠录制", "图像识别", "组合任务", "规则回放",
                                   "区域监控", "脚本编排", "本地运行")):
-            ctk.CTkLabel(
+            tag = ctk.CTkLabel(
                 tags, text=text, height=30, corner_radius=14,
                 fg_color=theme.CARD2, text_color=theme.TEXT,
                 font=(theme.FONT, theme.fs(10)), padx=9,
-            ).grid(row=0, column=i, sticky="w", padx=(0, 5), pady=3)
+            )
+            tag.grid(row=0, column=i, sticky="w", padx=(0, 5), pady=3)
+            self._settings_about_last_tag = tag
 
         native_label(
             left,
             "适用人群：办公与后台操作人员、测试与演示人员、自动化爱好者、游戏日常用户",
-            8, theme.MUTED, anchor="w", justify="left", wraplength=840,
+            8, theme.MUTED, anchor="w", justify="left", wraplength=800,
         ).pack(anchor="w", pady=(4, 0))
 
-        right = ctk.CTkFrame(body, fg_color="transparent")
-        right.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
-        info = ctk.CTkFrame(right, fg_color=theme.BG2, corner_radius=10)
-        info.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.94, relheight=0.88)
+        info = ctk.CTkFrame(about, fg_color=theme.BG2, corner_radius=12, width=290, height=200)
+        info.place(relx=1.0, rely=0.5, anchor="e")
         info.grid_columnconfigure(0, weight=1)
+        self._settings_about_info = info
+        body.bind("<Configure>", lambda _e: self.after_idle(self._center_settings_about_info))
+        self.after(60, self._center_settings_about_info)
         info_rows = (
             "版本　　v%s" % APP_VERSION,
             "技术栈　Python + CustomTkinter",
@@ -267,6 +271,28 @@ class SettingsPageMixin:
                       font=(theme.FONT, theme.fs(11), "bold"),
                       command=self._open_project).grid(
             row=4, column=0, sticky="ew", padx=10, pady=(6, 8))
+
+    def _center_settings_about_info(self):
+        body = getattr(self, "_settings_about_body", None)
+        tag = getattr(self, "_settings_about_last_tag", None)
+        info = getattr(self, "_settings_about_info", None)
+        if body is None or tag is None or info is None:
+            return
+        try:
+            body.update_idletasks()
+            card = getattr(self, "_settings_about_card", None)
+            if card is None:
+                return
+            card_left = card.winfo_rootx()
+            card_width = max(1, card.winfo_width())
+            card_right = card_left + card_width
+            tag_right = tag.winfo_rootx() + tag.winfo_width()
+            center_x = (tag_right + card_right) / 2.0
+            relative_x = max(0.0, min(1.0, (center_x - card_left) / card_width))
+            info.place(relx=relative_x, rely=0.5, anchor="center")
+            info.lift()
+        except Exception:
+            pass
 
     def _open_license(self):
         try:

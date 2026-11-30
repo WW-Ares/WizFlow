@@ -194,7 +194,7 @@ class RecordPageMixin:
             pass
         style.configure("WF.Treeview", background=theme.BG2, fieldbackground=theme.BG2,
                         foreground=theme.TEXT, rowheight=max(24, theme.fs(13)),
-                        borderwidth=0, relief="flat", font=(theme.FONT, 11),
+                        borderwidth=0, relief="flat", font=(theme.FONT, 10),
                         bordercolor=theme.BG2, lightcolor=theme.BG2, darkcolor=theme.BG2)
         style.configure("WF.Treeview.Heading", background=theme.CARD2, foreground=theme.MUTED,
                         relief="flat", font=(theme.FONT, 10, "bold"), padding=(6, 3),
