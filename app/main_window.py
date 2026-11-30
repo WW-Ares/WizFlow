@@ -26,6 +26,7 @@ from core.player import Player
 from core.recorder import Recorder
 from core.screen import TemplateMatcher
 from core.rules import BackgroundRuleEngine
+from core.input_broker import INPUT_BROKER
 from core.vdisplay import keepalive
 from core.window_geometry import center_on_primary, primary_work_area, rect_visible_enough
 from core.winapi import is_admin, set_awake
@@ -68,11 +69,11 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.matcher = TemplateMatcher()
         self.recorder = Recorder(self._record_callback)
         self.player = Player(self.matcher, self._player_status, self._player_finished,
-                             self._player_trace)
+                             self._player_trace,
+                             lambda level, text: self.ui_queue.put(
+                                 ("monitor_alert", level, text)))
         self.hotkeys: HotkeyManager | None = None
-        self.rules_engine = BackgroundRuleEngine(
-            lambda: self.cfg.data,
-            lambda rule_id, act: self.ui_queue.put(("rule_action", rule_id, act)))
+        self.rules_engine = self._new_rules_engine()
         self._last_dpi = None
         self._script_warn_at = {}
 
@@ -191,7 +192,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         side.place(x=0, y=0, relwidth=1, relheight=1)
 
         self.nav: dict[str, ctk.CTkButton] = {}
-        items = [("record", "▣ 录制回放"), ("monitor", "◎ 区域监控"), ("settings", "⚙ 设置")]
+        items = [("record", "▣ 录制回放"), ("monitor", "◎ 后台监控"), ("settings", "⚙ 设置")]
         for i, (key, text) in enumerate(items):
             b = ctk.CTkButton(side, text=text, anchor="w", height=38, width=112,
                               fg_color="transparent", hover_color=theme.CARD2,
@@ -260,9 +261,18 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                 continue
             if item is None:
                 break
-            act, center = item
+            if len(item) >= 3:
+                act, center, rule_id = item[0], item[1], item[2]
+            else:
+                act, center = item
+                rule_id = ""
             try:
-                execute_input(act, center, dry_run=False, stop_event=self.input_stop)
+                with INPUT_BROKER.try_background(5000) as acquired:
+                    if not acquired:
+                        text = "输入通道繁忙，已跳过后台动作"
+                        self.ui_queue.put(("rule_skipped", rule_id, text))
+                    else:
+                        execute_input(act, center, dry_run=False, stop_event=self.input_stop)
             except Exception as exc:
                 log("后台输入动作失败: %s" % exc, "WARN")
 
@@ -299,6 +309,29 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         except Exception:
             pass
         log(msg, level.upper())
+
+    def _new_rules_engine(self):
+        return BackgroundRuleEngine(
+            lambda: self.cfg.data,
+            lambda rule_id, act: self.ui_queue.put(("rule_action", rule_id, act)),
+            lambda level, text: self.ui_queue.put(("rule_alert", level, text)))
+
+    def _watch_rules_engine(self):
+        if getattr(self, "_quitting", False):
+            return
+        try:
+            if not self.rules_engine.is_alive():
+                try:
+                    self.rules_engine.stop()
+                except Exception:
+                    pass
+                self.rules_engine = self._new_rules_engine()
+                self.rules_engine.start()
+                self._sync_rule_engine_pause()
+                self._toast("后台规则引擎已自动重启", "warn")
+        except Exception as exc:
+            log("后台规则引擎看护异常: %s" % exc, "ERROR")
+        self.after(3000, self._watch_rules_engine)
 
     def _sync_rule_engine_pause(self):
         try:
@@ -436,7 +469,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.ui_queue.put(("player_status", text, progress))
 
     def _player_finished(self, reason: str):
-        self.ui_queue.put(("player_done", reason))
+        self.ui_queue.put(("player_done", reason, self.player.finished_run_id))
 
     def _player_trace(self, trace: dict):
         self.ui_queue.put(("player_trace", trace))
@@ -451,9 +484,12 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                 elif kind == "player_status":
                     self._apply_player_status(msg[1], msg[2])
                 elif kind == "player_done":
-                    self._apply_player_done(msg[1])
+                    if len(msg) < 3 or int(msg[2]) == int(self.player.run_id):
+                        self._apply_player_done(msg[1])
                 elif kind == "player_trace":
                     self._apply_player_trace(msg[1])
+                elif kind == "autostart_script":
+                    self._start_script_loaded(msg[1], msg[3], msg[2])
                 elif kind == "hotkey":
                     self._handle_hotkey(msg[1])
                 elif kind == "live":
@@ -468,6 +504,16 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                     self._handle_tray(msg[1])
                 elif kind == "rule_action":
                     self._handle_rule_action(msg[1], msg[2])
+                elif kind in ("rule_alert", "monitor_alert"):
+                    level = msg[1] if len(msg) > 1 else "error"
+                    text = msg[2] if len(msg) > 2 else "监控错误"
+                    self._notify_user(text)
+                    self._toast(text, level)
+                elif kind == "rule_skipped":
+                    rule_id = msg[1] if len(msg) > 1 else ""
+                    text = msg[2] if len(msg) > 2 else "输入通道繁忙，已跳过后台动作"
+                    self.rules_engine.note_skipped(rule_id)
+                    self._toast(text, "warn")
         except queue.Empty:
             pass
         except Exception as exc:
@@ -556,7 +602,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             center = act.get("_center") or (0, 0)
             item = dict(act)
             item.pop("_center", None)
-            self.input_queue.put((item, center))
+            self.input_queue.put((item, center, rule_id))
             return
         if typ == "notify":
             self._notify_user(str(act.get("text", "") or "规则通知"))
@@ -630,6 +676,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self._start_hotkeys()
         if not self.rules_engine.is_alive():
             self.rules_engine.start()
+        self.after(3000, self._watch_rules_engine)
         if bool(self.cfg.get("vdisplay_parsec", False)):
             self.parsec_status.configure(text="状态：正在启动虚拟屏…", text_color=theme.WARN)
             threading.Thread(target=self._enable_parsec_bg, daemon=True).start()

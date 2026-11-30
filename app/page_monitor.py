@@ -1,4 +1,4 @@
-"""区域监控页。"""
+"""后台监控页。"""
 from __future__ import annotations
 
 import copy
@@ -31,7 +31,7 @@ from core.screen import grab, load_image, resolve_image_path, to_ctk_image
 from core.script import list_scripts, new_script_path
 from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
-from .rules_window import RulesWindow
+from .rules_window import GlobalRulesWindow, NodeRulesWindow
 from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .key_record_dialog import KeyRecordDialog
@@ -259,14 +259,24 @@ class MonitorPageMixin:
         except Exception as exc:
             self._toast("导出失败：%s" % exc, "error")
 
-    def _rewrite_icon_path(self, path) -> str:
+    @staticmethod
+    def _file_sha1(path: Path) -> str:
+        import hashlib
+        h = hashlib.sha1()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _rewrite_icon_path(self, path, icon_map=None) -> str:
         raw = str(path or "")
         if not raw:
             return ""
         name = Path(raw).name
-        return ("icons/" + name) if (ICONS_DIR / name).is_file() else raw
+        mapped = (icon_map or {}).get(name, name)
+        return ("icons/" + mapped) if (ICONS_DIR / mapped).is_file() else raw
 
-    def _rewrite_rule_icons(self, rules) -> int:
+    def _rewrite_rule_icons(self, rules, icon_map=None) -> int:
         """把导入规则里的绝对/旧路径改写成本机 icons/ 路径；返回缺失数量。"""
         missing = 0
         for r in rules or []:
@@ -278,13 +288,13 @@ class MonitorPageMixin:
                 raw = str(t or "")
                 if not raw:
                     continue
-                new = self._rewrite_icon_path(raw)
+                new = self._rewrite_icon_path(raw, icon_map)
                 if new == raw and not (ICONS_DIR / Path(raw).name).is_file():
                     missing += 1
                 out.append(new)
             if out:
                 r["templates"] = out
-                r["template"] = out[0]
+                r.pop("template", None)
         return missing
 
     def _import_scheme(self):
@@ -294,6 +304,7 @@ class MonitorPageMixin:
         if not path:
             return
         missing = 0
+        icon_map = {}
         try:
             tmpdir = None
             if zipfile.is_zipfile(path):
@@ -317,8 +328,17 @@ class MonitorPageMixin:
                             target.mkdir(parents=True, exist_ok=True)
                             continue
                         target.parent.mkdir(parents=True, exist_ok=True)
+                        total = locals().get("_zip_total", 0)
                         with z.open(info) as src, open(target, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
+                            while True:
+                                chunk = src.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if total > 200 * 1024 * 1024:
+                                    raise ValueError("压缩包解压后超过 200MB")
+                                dst.write(chunk)
+                        _zip_total = total
                 scheme_file = root / "scheme.json"
                 if not scheme_file.exists():
                     matches = list(root.rglob("scheme.json"))
@@ -330,17 +350,29 @@ class MonitorPageMixin:
                 if icon_dir.exists():
                     ICONS_DIR.mkdir(parents=True, exist_ok=True)
                     for f in icon_dir.iterdir():
-                        if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp"):
-                            shutil.copy2(f, ICONS_DIR / f.name)
+                        if not (f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp")):
+                            continue
+                        digest = self._file_sha1(f)[:8]
+                        target_name = f.name
+                        target = ICONS_DIR / target_name
+                        if target.exists() and self._file_sha1(target) != self._file_sha1(f):
+                            target_name = "%s_%s%s" % (f.stem, digest, f.suffix.lower())
+                            target = ICONS_DIR / target_name
+                        if not target.exists():
+                            shutil.copy2(f, target)
+                        icon_map[f.name] = target_name
                 group = data.get("group") if isinstance(data, dict) else None
                 if isinstance(group, dict):
-                    missing += self._rewrite_rule_icons(group.get("rules") or [])
+                    missing += self._rewrite_rule_icons(group.get("rules") or [], icon_map)
+                    for rule in group.get("rules") or []:
+                        if isinstance(rule, dict):
+                            rule["resident"] = False
                 profile = data.get("profile") if isinstance(data, dict) else None
                 if isinstance(profile, dict):
                     for key in ("template",):
                         raw = str(profile.get(key) or "")
                         if raw:
-                            new = self._rewrite_icon_path(raw)
+                            new = self._rewrite_icon_path(raw, icon_map)
                             if new == raw:
                                 missing += 1
                             profile[key] = new
@@ -359,9 +391,14 @@ class MonitorPageMixin:
             self._toast("文件格式不正确", "warn")
             return
         name = data.get("name") or Path(path).stem
+        imported_group = data.get("group", {})
+        if isinstance(imported_group, dict):
+            for rule in imported_group.get("rules") or []:
+                if isinstance(rule, dict):
+                    rule["resident"] = False
         scheme = {"id": "scheme_" + uuid.uuid4().hex[:8], "name": name,
                   "profile": data.get("profile", {}),
-                  "group": data.get("group", {}),
+                  "group": imported_group,
                   "_v2": True}
         self._update_active_scheme_memory()
         self.schemes.append(scheme)
@@ -455,20 +492,20 @@ class MonitorPageMixin:
         self.icons_scroll = AutoScrollFrame(icons.body, height=282)
         self.icons_scroll.pack(fill="x")
 
-        rules = Card(page, "监控规则", "常驻 = 脚本外运行；也可插入脚本节点")
+        rules = Card(page, "后台监控", "常驻 = 脚本外运行；也可复制为脚本监控步骤")
         rules.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(6, 0))
         top = ctk.CTkFrame(rules.body, fg_color="transparent")
         top.pack(fill="x")
         ctk.CTkButton(top, text="+ 新建规则", width=92, height=28, fg_color=theme.ACCENT,
                       text_color="#04121f", font=(theme.FONT, theme.fs(10), "bold"),
                       command=self._new_rule).pack(side="left")
-        ctk.CTkButton(top, text="管理组", width=64, height=28, fg_color=theme.PURPLE,
+        ctk.CTkButton(top, text="高级编辑", width=64, height=28, fg_color=theme.PURPLE,
                       text_color="white", font=(theme.FONT, theme.fs(9)),
                       command=self._open_rules_window).pack(side="left", padx=6)
         ctk.CTkButton(top, text="测试全部", width=68, height=28, fg_color=theme.CARD2,
                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
                       command=self._test_all_rules).pack(side="left")
-        ctk.CTkButton(top, text="插入整组", width=68, height=28, fg_color=theme.CARD2,
+        ctk.CTkButton(top, text="复制整组", width=68, height=28, fg_color=theme.CARD2,
                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
                       command=self._insert_multi_group).pack(side="left", padx=6)
         self.rules_status = label(rules.body, "状态：未启用", 9, theme.MUTED)
@@ -592,11 +629,11 @@ class MonitorPageMixin:
             ctk.CTkButton(srow, text="删除", width=40, height=22, fg_color=theme.DANGER,
                           text_color="white", font=(theme.FONT, theme.fs(9)),
                           command=lambda r=rid: self._delete_rule(r)).pack(side="right", padx=2)
-            insert_btn = ctk.CTkButton(srow, text="插入", width=40, height=22, fg_color=theme.CARD2,
+            insert_btn = ctk.CTkButton(srow, text="复制到脚本", width=72, height=22, fg_color=theme.CARD2,
                                        hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
                                        command=lambda r=rid: self._insert_rule(r))
             insert_btn.pack(side="right", padx=2)
-            Tooltip(insert_btn, "插入为脚本节点；首次命中并执行动作后结束")
+            Tooltip(insert_btn, "复制为脚本监控步骤；首次命中并执行动作后结束")
             resbox = ctk.CTkFrame(srow, fg_color="transparent")
             resbox.pack(side="right", padx=(0, 4))
             rule_on = bool(rule.get("enabled", True))
@@ -618,7 +655,7 @@ class MonitorPageMixin:
             resident = sum(1 for r in rules if r.get("resident"))
             links = len(self.multi_group.get("links") or [])
             self.multi_label.configure(
-                text="规则 %d 条 · 常驻 %d 条 · 关联组 %d 个（点「管理组」）"
+                text="规则 %d 条 · 常驻 %d 条 · 关联组 %d 个（点「高级编辑」）"
                      % (len(rules), resident, links))
         except Exception:
             pass
@@ -720,9 +757,8 @@ class MonitorPageMixin:
         g["links"] = []
         # 单规则脚本节点默认命中一次后结束；有限超时避免后续轮次漏检时永久卡住。
         apply_exec_policy(g, DEFAULT_EXEC_POLICY)
-        g["stop_on_match"] = False
         # 插入单条规则只写脚本节点，不能用单规则组覆盖当前方案
-        self._insert_multi_group(g, persist=False)
+        self._insert_multi_group(g)
 
     def _export_rules(self):
         path = filedialog.asksaveasfilename(
@@ -1069,30 +1105,33 @@ class MonitorPageMixin:
             self._toast("监控规则已保存：%d 条规则" % len(self.multi_group.get("rules", [])), "ok")
 
     def _open_rules_window(self, group=None, on_save=None, show_policy=False):
-        if not self._ensure_region_shot():
-            return
         region = self.monitor_profile.region
         if group is None:
+            if not self._ensure_region_shot():
+                return
             self.multi_group["region"] = [int(v) for v in region]
-            edit_group = self.multi_group
-            save_cb = self._save_multi_group
-        else:
-            edit_group = normalize_monitor_group(copy.deepcopy(group))
-            save_cb = on_save
-        RulesWindow(self, edit_group, self.region_shot, region,
-                    on_save=save_cb,
-                    on_insert=self._insert_multi_group,
-                    on_template_saved=self._refresh_icons,
-                    show_policy=show_policy)
+            GlobalRulesWindow(self, self.multi_group, self.region_shot, region,
+                              on_save=self._save_multi_group,
+                              on_template_saved=self._refresh_icons)
+            return
+        edit_group = normalize_monitor_group(copy.deepcopy(group), scope="node")
+        scheme = edit_group.get("scheme_name") or ""
+        if not scheme:
+            active = self._active_scheme()
+            scheme = active.get("name", "") if active else ""
+        NodeRulesWindow(self, edit_group, on_apply=on_save, scheme_hint=scheme)
 
-    def _insert_multi_group(self, group=None, persist=True, policy=None):
-        g = normalize_monitor_group(group or self.multi_group)
+    def _insert_multi_group(self, group=None, policy=None):
+        if getattr(self, "_editing", False):
+            self._toast("编辑事件中不能插入，请先保存或退出编辑", "warn")
+            return
+        g = normalize_monitor_group(group or self.multi_group, scope="background")
         if policy is None:
             initial = g.get("exec_policy") or DEFAULT_EXEC_POLICY
             dlg = MonitorPolicyDialog(
-                self, title="插入监控规则到脚本",
+                self, title="复制监控步骤到脚本",
                 rule_name=g.get("name", "监控组"), policy=initial,
-                confirm_text="插入")
+                confirm_text="复制")
             self.wait_window(dlg)
             policy = dlg.result
             if policy is None:
@@ -1100,6 +1139,11 @@ class MonitorPageMixin:
         apply_exec_policy(g, policy)
         g["region"] = [int(v) for v in self.monitor_profile.region]
         g["capture_mode"] = self.monitor_profile.capture_mode
+        g["window_title"] = self.monitor_profile.window_title
+        g["window_class"] = self.monitor_profile.window_class
+        g["window_process"] = self.monitor_profile.window_process
+        g["window_hwnd"] = int(self.monitor_profile.window_hwnd or 0)
+        g["poll_ms"] = max(20, int(self.monitor_profile.poll_ms or 150))
         if not g.get("rules"):
             self._toast("规则集为空，请先添加图标规则", "warn")
             return
@@ -1111,18 +1155,24 @@ class MonitorPageMixin:
         if not self.script_path:
             self.script_path = new_script_path()
             self._refresh_scripts(select=self.script_path)
-        ev = group_to_event(g)
+        node = normalize_monitor_group(g, scope="node")
+        ev = group_to_event(node)
         s = self._active_scheme()
+        source = dict(ev.get("source") or {})
         if s:
-            ev["scheme_id"] = s.get("id", "")
-            ev["scheme_name"] = s.get("name", "")
-        self._add_event(ev)
-        if persist:
-            self._save_multi_group(g)
+            source["scheme_id"] = s.get("id", "")
+            source["scheme_name"] = s.get("name", "")
+            ev["scheme_id"] = source["scheme_id"]
+            ev["scheme_name"] = source["scheme_name"]
+        source["rule_ids"] = [str(r.get("id", "")) for r in node.get("rules") or []]
+        source["copied_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        ev["source"] = source
+        if not self._add_event(ev):
+            return
         if not self._save_script(silent=True):
             return
         self._show_page("record")
-        self._toast("多图标监控节点已插入：%d 条规则" % len(g["rules"]), "ok")
+        self._toast("监控步骤已复制到脚本：%d 条规则" % len(g["rules"]), "ok")
 
     def _pause_scene_preview(self):
         if self.preview_stop is not None and not self.preview_stop.is_set():
@@ -1564,24 +1614,3 @@ class MonitorPageMixin:
                     self.match_panel.show_pil(to_ctk_image(crop))
             except Exception:
                 pass
-
-    def _insert_monitor_event(self):
-        self._sync_profile()
-        ok, err = self.monitor_profile.valid()
-        if not ok:
-            self._toast(err, "warn")
-            return
-        if not self.script_path:
-            self.script_path = new_script_path()
-            self._refresh_scripts(select=self.script_path)
-        ev = self.monitor_profile.to_event()
-        s = self._active_scheme()
-        if s:
-            ev["scheme_id"] = s.get("id", "")
-            ev["scheme_name"] = s.get("name", "")
-        self._add_event(ev)
-        if not self._save_script(silent=True):
-            return
-        self._show_page("record")
-        self._toast("监控节点已插入脚本：%s（命中后点击图标中心）" % ev.get("name"), "ok")
-

@@ -16,6 +16,7 @@ from .screen import MatchResult
 from .script import ScriptDoc
 from .winapi import (key_down, key_up, mouse_down, mouse_up,
                      mouse_wheel, set_cursor_pos)
+from .input_broker import INPUT_BROKER
 
 
 @dataclass
@@ -240,6 +241,7 @@ def _do_script(player, action, ctx):
 
 
 def execute_actions(player, actions, ctx: ActionContext) -> str:
+    input_types = {"click", "wheel", "long_press", "move", "drag", "key", "text"}
     for action in actions or []:
         if not isinstance(action, dict):
             continue
@@ -249,7 +251,10 @@ def execute_actions(player, actions, ctx: ActionContext) -> str:
         if delay and not player._wait(delay):
             return "stopped"
         typ = str(action.get("type", "")).lower()
+        lease = INPUT_BROKER.try_player() if typ in input_types else None
         try:
+            if lease is not None and not lease.__enter__():
+                return "input_busy"
             if typ == "click":
                 r = _do_click(player, action, ctx.match)
             elif typ == "wheel":
@@ -281,11 +286,15 @@ def execute_actions(player, actions, ctx: ActionContext) -> str:
             else:
                 log("未知动作类型: %s" % typ, "WARN")
                 r = "unknown"
-            if r in ("stopped",):
+            if r == "stopped":
                 return r
         except Exception as exc:
             log("动作执行失败 %s: %s" % (typ, exc), "ERROR")
+        finally:
+            if lease is not None:
+                lease.__exit__(None, None, None)
     return "ok"
+
 
 def action_summary(a: dict) -> str:
     t = str(a.get("type", "")).lower()

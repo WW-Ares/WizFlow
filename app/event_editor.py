@@ -10,7 +10,9 @@ import customtkinter as ctk
 
 from config import ICONS_DIR, SCRIPTS_DIR
 from core.hotkeys import parse_hotkey
+from core.keynames import normalize_key_name
 from core.script import list_scripts
+from core.monitor_rules import group_to_event
 from core.winapi import EXTENDED_VKS
 from . import theme
 from .key_record_dialog import KeyRecordDialog
@@ -28,7 +30,7 @@ KIND_WHEEL = "滚轮"
 KIND_KEY = "键盘按键"
 KIND_TEXT = "文本输入"
 KIND_WAIT = "等待"
-KIND_MONITOR = "监控节点"
+KIND_MONITOR = "等待图像"
 KIND_GROUP = "监控组"
 KIND_SCRIPT = "运行脚本"
 KIND_RAW = "原始 JSON"
@@ -59,12 +61,8 @@ def combo_from_action(action) -> str:
         name = str(action[1] or "").lower()
     except Exception:
         return ""
-    name = {"ctrl_l": "ctrl", "ctrl_r": "ctrl", "shift_l": "shift", "shift_r": "shift",
-            "alt_l": "alt", "alt_r": "alt", "win_l": "win", "win_r": "win",
-            "escape": "esc", "return": "enter", "super_l": "win", "super_r": "win"}.get(name, name)
-    if name:
-        return name
-    return "vk_%d" % vk
+    name = normalize_key_name(vk, name)
+    return name or ("vk_%d" % vk)
 
 
 def build_key_events(combo: str, mode: str = "按下并抬起",
@@ -198,7 +196,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             return KIND_CLICK
         typ = str(ev.get("type", "event")).lower()
         if typ == "monitor":
-            return KIND_MONITOR
+            return KIND_RAW
         if typ == "monitor_group":
             return KIND_GROUP
         if typ == "wait":
@@ -661,7 +659,7 @@ class EventEditorDialog(ctk.CTkToplevel):
     def _build_group(self):
         n = len(self.event.get("rules") or [])
         self._hint("这是一个多图标监控组节点，共 %d 条规则。" % n)
-        self._hint("请到「区域监控」页 →「多图标规则」里编辑；列表里双击该节点可直接跳转。")
+        self._hint("双击事件列表中的监控步骤可打开专用编辑器；本窗口只修改延迟和备注。")
         self._hint("本窗口只修改延迟和备注。")
 
     def _build_script(self):
@@ -818,18 +816,40 @@ class EventEditorDialog(ctk.CTkToplevel):
                 wait_ms = 8000
             on_hit = self.hit_actions.get() if hasattr(self, "hit_actions") else []
             on_miss = self.miss_actions.get() if hasattr(self, "miss_actions") else []
-            ev = {"type": "monitor", "name": name, "region": region, "template": tpl,
-                  "threshold": round(thr, 3), "poll_ms": poll,
-                  "timeout_ms": wait_ms if mode == "timeout" else 0,
-                  "wait_mode": mode, "wait_ms": wait_ms,
-                  "multiscale": True, "delay": delay,
-                  "on_hit": on_hit, "on_miss": on_miss, "on_timeout": on_miss}
-            return [ev]
+            timeout_ms = 100 if mode == "once" else (wait_ms if mode == "timeout" else 0)
+            group = {
+                "type": "monitor_group", "schema": 2, "name": name, "delay": delay,
+                "region": region, "capture_mode": "screen", "poll_ms": max(20, poll),
+                "match_mode": "any", "max_actions_per_tick": 1,
+                "step_timeout_ms": 3000,
+                "exec_policy": {"run_mode": "once", "timeout_ms": timeout_ms,
+                                "on_timeout": "continue"},
+                "rules": [{
+                    "id": "r1", "name": name, "enabled": True,
+                    "templates": [tpl], "template_rect": [], "roi": [],
+                    "threshold": round(thr, 3), "multiscale": True, "priority": 50,
+                    "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,
+                    "fires_per_present": 1, "recheck": True, "actions": on_hit,
+                }],
+                "links": [],
+            }
+            return [group_to_event(group)]
 
         if kind == KIND_GROUP:
             if not self.event:
-                self._warn("监控组节点请从「区域监控」页插入")
-                return None
+                from .rules_window import NodeRulesWindow
+                holder = {}
+
+                def applied(group):
+                    holder["group"] = group
+
+                dlg = NodeRulesWindow(self, {}, on_apply=applied, scheme_hint="新建监控步骤")
+                self.wait_window(dlg)
+                if "group" not in holder:
+                    return None
+                ev = group_to_event(holder["group"])
+                ev["delay"] = delay
+                return [ev]
             ev = dict(self.event)
             ev["delay"] = delay
             return [ev]

@@ -1,4 +1,4 @@
-"""监控节点插入/运行策略对话框。"""
+"""监控步骤复制/运行策略对话框。"""
 from __future__ import annotations
 
 import tkinter as tk
@@ -54,7 +54,7 @@ class MonitorPolicyDialog(ctk.CTkToplevel):
 
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", padx=18, pady=8)
-        label(row, "未命中等待", 11, theme.MUTED, width=110, anchor="w").pack(side="left")
+        label(row, "命中等待/最长监控", 11, theme.MUTED, width=140, anchor="w").pack(side="left")
         mode = "limit" if self._policy["timeout_ms"] > 0 else "forever"
         self.timeout_mode_var = tk.StringVar(value=TIMEOUT_DISP[mode])
         ctk.CTkOptionMenu(row, variable=self.timeout_mode_var,

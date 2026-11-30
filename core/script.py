@@ -1,6 +1,6 @@
 """脚本读写。
 
-兼容 KeymouseGo 的 json5 事件格式，同时扩展 type=monitor 节点。
+兼容 KeymouseGo 的 json5 事件格式，并支持 monitor_group 监控步骤。
 
 事件：
   {"type":"event","event_type":"EM","delay":120,"action_type":"mouse left down","action":[x,y]}
@@ -207,7 +207,8 @@ def vk_label(vk: int, name: str = "") -> str:
         vk = int(vk)
     except Exception:
         vk = 0
-    n = (name or "").lower()
+    from .keynames import normalize_key_name
+    n = normalize_key_name(vk, name)
     if n in _KEY_CN:
         return _KEY_CN[n]
     if vk in _KEY_VK_CN:
@@ -247,24 +248,17 @@ def describe_event(ev: dict) -> dict:
     note = str(ev.get("note", "") or "")
     out = {"kind": "事件", "action": "", "params": "", "delay": delay, "note": note}
     if typ == "monitor":
-        region = ev.get("region") or [0, 0, 0, 0]
-        out.update(kind="监控", action=str(ev.get("name", "单图标监控")),
-                   params="[%d,%d,%d,%d] · 阈值 %.2f · %dms"
-                          % (int(region[0]) if len(region) > 0 else 0,
-                             int(region[1]) if len(region) > 1 else 0,
-                             int(region[2]) if len(region) > 2 else 0,
-                             int(region[3]) if len(region) > 3 else 0,
-                             float(ev.get("threshold", 0.85)),
-                             int(ev.get("poll_ms", 150) or 150)))
+        out.update(kind="不支持", action="旧监控节点",
+                   params="本版本已不再执行，请重新创建监控步骤")
         return out
     if typ == "monitor_group":
-        out.update(kind="监控组", action=str(ev.get("name", "多图标监控")),
-                   params="%d 条规则 · %s · %dms · %s"
-                          % (len(ev.get("rules") or []),
-                             {"any": "任一命中", "all": "全部命中",
-                              "exclusive": "互斥", "sequence": "顺序"}.get(str(ev.get("match_mode", "any")), "任一命中"),
-                             int(ev.get("poll_ms", 150) or 150),
-                             "执行一次" if str(ev.get("run_mode", "continuous")) == "once" else "持续运行"))
+        try:
+            from .rule_eval import describe_group
+            summary = describe_group(ev)
+        except Exception:
+            summary = "%d 条规则" % len(ev.get("rules") or [])
+        out.update(kind="监控步骤", action=str(ev.get("name", "监控组")),
+                   params=summary)
         return out
     if typ == "wait":
         out.update(kind="等待", action="等待", params="%d 毫秒" % int(ev.get("ms", 0) or 0))

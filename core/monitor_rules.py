@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from .actions import ActionContext, execute_actions
 from .log import log
 from .capture import make_source
 from .screen import MatchResult, TemplateMatcher, grab, resolve_image_path
+from .rule_eval import (INPUT_ACTION_TYPES, GroupRuntime, PresenceTracker,
+                        RuleState, RuleView, actions_have_input, can_fire, commit,
+                        evaluate)
+from .arbiter import ARBITER
 
 DEFAULTS_RULE = {
     "name": "规则",
     "enabled": True,
-    "template": "",
     "templates": [],
     "template_rect": [],
     "roi": [],
@@ -30,6 +32,7 @@ DEFAULTS_RULE = {
     "group": "",
     "recheck": True,
     "resident": False,
+    "yield_to_script": True,
     "actions": [],
     "miss_actions": [],
 }
@@ -40,9 +43,7 @@ DEFAULTS_GROUP = {
     "poll_ms": 150,
     "match_mode": "any",
     "max_actions_per_tick": 1,
-    "run_mode": "continuous",
-    "timeout_ms": 0,
-    "stop_on_match": False,
+    "step_timeout_ms": 3000,
     "capture_mode": "screen",
     "window_title": "",
     "window_class": "",
@@ -93,28 +94,18 @@ def normalize_exec_policy(d: dict | None = None) -> dict:
 
 def exec_policy_from_group(d: dict | None = None) -> dict:
     d = d or {}
-    if isinstance(d.get("exec_policy"), dict):
-        return normalize_exec_policy(d["exec_policy"])
-    legacy_mode = str(d.get("run_mode", "continuous") or "continuous").lower()
-    if d.get("stop_on_match"):
-        legacy_mode = "once"
-    return normalize_exec_policy({
-        "run_mode": legacy_mode,
-        "timeout_ms": d.get("timeout_ms", 0),
-        "on_timeout": d.get("on_timeout", "continue"),
-    })
+    return normalize_exec_policy(d.get("exec_policy") if isinstance(d.get("exec_policy"), dict)
+                                 else DEFAULT_EXEC_POLICY)
 
 
 def apply_exec_policy(d: dict, policy: dict | None) -> dict:
     p = normalize_exec_policy(policy)
     d["exec_policy"] = dict(p)
-    d["run_mode"] = p["run_mode"]
-    d["timeout_ms"] = p["timeout_ms"]
-    d["on_timeout"] = p["on_timeout"]
     return p
 
 
-def normalize_rule(d: dict, idx: int = 0) -> dict:
+def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
+                   warnings: list | None = None) -> dict:
     out = dict(DEFAULTS_RULE)
     d = d or {}
     out.update(d)
@@ -132,7 +123,7 @@ def normalize_rule(d: dict, idx: int = 0) -> dict:
     else:
         t = str(d.get("template", "") or "")
         out["templates"] = [t] if t else []
-    out["template"] = out["templates"][0] if out["templates"] else str(d.get("template", "") or "")
+    out.pop("template", None)
     out["template_rect"] = [_i(v) for v in (d.get("template_rect") or [])][:4]
     out["roi"] = [_i(v) for v in (d.get("roi") or [])][:4]
     out["threshold"] = max(0.1, min(0.999, _f(d.get("threshold", 0.85), 0.85)))
@@ -142,43 +133,29 @@ def normalize_rule(d: dict, idx: int = 0) -> dict:
     out["miss_cooldown_ms"] = max(0, _i(d.get("miss_cooldown_ms", out["cooldown_ms"]),
                                        out["cooldown_ms"]))
     out["poll_ms"] = max(0, _i(d.get("poll_ms", 0), 0))
-    present = d.get("present_ms", None)
-    absent = d.get("absent_ms", None)
-    if present is None:
-        if "stable_frames" in d:
-            sf = max(1, _i(d.get("stable_frames", 1), 1))
-            poll = max(30, _i(d.get("poll_ms", 0) or 150, 150))
-            present = 0 if sf <= 1 else (sf - 1) * poll
-        else:
-            present = 300
-    if absent is None:
-        absent = 600
-    out["present_ms"] = max(0, _i(present, 300))
-    out["absent_ms"] = max(0, _i(absent, 600))
-    if "fires_per_present" in d:
-        fires = _i(d.get("fires_per_present", 1), 1)
-    elif "require_absence" in d:
-        fires = 1 if bool(d.get("require_absence", True)) else 0
-    else:
-        fires = 1
-    out["fires_per_present"] = max(0, fires)
+    out["present_ms"] = max(0, _i(d.get("present_ms", 300), 300))
+    out["absent_ms"] = max(0, _i(d.get("absent_ms", 600), 600))
+    out["fires_per_present"] = max(0, _i(d.get("fires_per_present", 1), 1))
     out["fires_per_absence"] = max(0, _i(d.get("fires_per_absence", 1), 1))
     out["group"] = str(d.get("group", "") or "")
     out["recheck"] = bool(d.get("recheck", True))
     out["enabled"] = bool(d.get("enabled", True))
     out["resident"] = bool(d.get("resident", False))
+    out["yield_to_script"] = bool(d.get("yield_to_script", True))
     if not out["enabled"]:
         out["resident"] = False
-    actions = d.get("actions") or []
-    out["actions"] = [a for a in actions if isinstance(a, dict)]
-    miss = d.get("miss_actions") or []
-    out["miss_actions"] = [a for a in miss if isinstance(a, dict)]
+    out["actions"] = [a for a in (d.get("actions") or []) if isinstance(a, dict)]
+    out["miss_actions"] = [a for a in (d.get("miss_actions") or []) if isinstance(a, dict)]
+    if scope == "node":
+        for key in ("miss_actions", "fires_per_absence", "miss_cooldown_ms", "poll_ms",
+                    "resident", "yield_to_script"):
+            out.pop(key, None)
     return out
 
 
-def normalize_link(d: dict, idx: int = 0) -> dict:
+def normalize_link(d: dict, idx: int = 0, scope: str = "background") -> dict:
     d = d or {}
-    return {
+    out = {
         "id": str(d.get("id") or ("g%d" % (idx + 1))),
         "name": str(d.get("name", "关联组%d" % (idx + 1))),
         "type": str(d.get("type", "exclusive")),
@@ -186,56 +163,83 @@ def normalize_link(d: dict, idx: int = 0) -> dict:
         "priority": _i(d.get("priority", 50), 50),
         "timeout_ms": max(0, _i(d.get("timeout_ms", 3000), 3000)),
         "actions": [a for a in (d.get("actions") or []) if isinstance(a, dict)],
+        "yield_to_script": bool(d.get("yield_to_script", True)),
     }
+    if scope == "node":
+        out.pop("yield_to_script", None)
+    return out
 
 
-def normalize_monitor_group(d: dict) -> dict:
+def normalize_monitor_group(d: dict, scope: str = "background",
+                            warnings: list | None = None) -> dict:
+    scope = "node" if scope == "node" else "background"
     out = dict(DEFAULTS_GROUP)
     d = d or {}
     out.update(d)
+    for key in ("run_mode", "timeout_ms", "on_timeout", "stop_on_match",
+                "monitor_error_policy", "on_error"):
+        out.pop(key, None)
+    out["schema"] = 2
     out["name"] = str(d.get("name", "监控组"))
     out["region"] = [_i(v) for v in (d.get("region") or [0, 0, 0, 0])][:4]
     out["poll_ms"] = max(20, _i(d.get("poll_ms", 150), 150))
     out["match_mode"] = str(d.get("match_mode", "any"))
     out["max_actions_per_tick"] = max(0, _i(d.get("max_actions_per_tick", 1), 1))
-    policy = exec_policy_from_group(d)
-    out["exec_policy"] = policy
-    out["run_mode"] = policy["run_mode"]
-    out["timeout_ms"] = policy["timeout_ms"]
-    out["on_timeout"] = policy["on_timeout"]
-    out["grace_ms"] = max(0, _i(d.get("grace_ms", 600), 600))
-    out["on_none_present"] = [a for a in (d.get("on_none_present") or [])
-                              if isinstance(a, dict)]
-    out["stop_on_match"] = bool(d.get("stop_on_match", False))
+    out["step_timeout_ms"] = max(0, _i(d.get("step_timeout_ms", 3000), 3000))
     out["capture_mode"] = str(d.get("capture_mode", "screen"))
     out["window_title"] = str(d.get("window_title", "") or "")
     out["window_class"] = str(d.get("window_class", "") or "")
     out["window_process"] = str(d.get("window_process", "") or "")
     out["window_hwnd"] = _i(d.get("window_hwnd", 0), 0)
+    if scope == "node":
+        out["exec_policy"] = exec_policy_from_group(d)
+        out.pop("grace_ms", None)
+        out.pop("on_none_present", None)
+    else:
+        out.pop("exec_policy", None)
+        out["grace_ms"] = max(0, _i(d.get("grace_ms", 600), 600))
+        out["on_none_present"] = [a for a in (d.get("on_none_present") or [])
+                                  if isinstance(a, dict)]
     rules = []
     seen = set()
     for i, r in enumerate(d.get("rules") or []):
-        nr = normalize_rule(r, i)
+        if not isinstance(r, dict):
+            continue
+        nr = normalize_rule(r, i, scope=scope, warnings=warnings)
         while nr["id"] in seen:
             nr["id"] += "_"
         seen.add(nr["id"])
         rules.append(nr)
     out["rules"] = rules
     links = []
-    for i, l in enumerate(d.get("links") or []):
-        links.append(normalize_link(l, i))
-    out["links"] = links
     by_id = {r["id"]: r for r in rules}
-    for l in links:
-        l["members"] = [rid for rid in l["members"] if rid in by_id]
+    for i, l in enumerate(d.get("links") or []):
+        if not isinstance(l, dict):
+            continue
+        nl = normalize_link(l, i, scope=scope)
+        missing = [rid for rid in nl["members"] if rid not in by_id]
+        nl["members"] = [rid for rid in nl["members"] if rid in by_id]
+        if missing and warnings is not None:
+            warnings.append("规则关系「%s」缺少成员：%s" % (nl.get("name", nl["id"]), ", ".join(missing)))
+        if not nl["members"]:
+            if warnings is not None:
+                warnings.append("规则关系「%s」没有有效成员，已忽略" % nl.get("name", nl["id"]))
+            continue
+        links.append(nl)
+    out["links"] = links
     for r in rules:
-        if r["group"] and not any(l["id"] == r["group"] for l in links):
+        if r.get("group") and not any(l["id"] == r["group"] for l in links):
             r["group"] = ""
+    if scope == "background" and warnings is not None:
+        for l in links:
+            members = [next((r for r in rules if r["id"] == rid), None) for rid in l["members"]]
+            if any(r and not r.get("resident", False) for r in members):
+                warnings.append("规则关系「%s」含非常驻成员，后台不参与运行" % l.get("name", l["id"]))
     return out
 
 
 def group_to_event(d: dict) -> dict:
-    ev = normalize_monitor_group(d)
+    ev = normalize_monitor_group(d, scope="node")
     ev["type"] = "monitor_group"
     ev["delay"] = 0
     return ev
@@ -303,40 +307,31 @@ def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0)) -> 
     return best
 
 
-@dataclass
-class RuleState:
-    streak: int = 0
-    hit_since: float = 0.0
-    miss_since: float = 0.0
-    present: bool = False
-    presence_fires: int = 0
-    prev_hit: bool = False
-    last_fire: float = 0.0
-    count: int = 0
-    last_match: MatchResult = field(default_factory=MatchResult)
-
-
 class MonitorEngine:
+    """Execute one monitor_group script step against a shared evaluator."""
+
     def __init__(self, matcher: TemplateMatcher):
         self.matcher = matcher
 
     def run(self, group: dict, player, script_dir: Path, stop_event, pause_event,
-            on_status) -> str:
-        group = normalize_monitor_group(group)
+            on_status) -> str | tuple[str, str]:
+        group = normalize_monitor_group(group, scope="node")
+        owner_id = "monitor:%s:%s" % (id(group), time.monotonic())
         try:
             source = make_source(group)
         except Exception as exc:
             on_status("抓屏源不可用: %s" % exc, None)
-            return "capture_error"
+            return ("error", "capture_error")
         try:
             return self._run_inner(group, player, script_dir, stop_event, pause_event,
-                                   on_status, source)
+                                   on_status, source, owner_id)
         finally:
+            ARBITER.release(owner_id)
             source.close()
 
     def _run_inner(self, group: dict, player, script_dir: Path, stop_event, pause_event,
-                   on_status, source) -> str:
-        group = normalize_monitor_group(group)
+                   on_status, source, owner_id: str) -> str | tuple[str, str]:
+        group = normalize_monitor_group(group, scope="node")
         is_screen = getattr(source, "mode", "screen") == "screen"
         origin = (0, 0) if is_screen else source.origin
 
@@ -346,236 +341,217 @@ class MonitorEngine:
         region = [int(v) for v in group["region"]]
         if len(region) != 4 or region[2] <= 0 or region[3] <= 0:
             on_status("监控组区域无效", None)
-            return "invalid_region"
-        raw_rules = group["rules"]
+            return ("error", "invalid_region")
+
         rules = []
-        for r in raw_rules:
-            rr = resolve_rule_templates(r, (script_dir,))
+        for raw in group["rules"]:
+            rr = resolve_rule_templates(raw, (script_dir,))
             if not rule_has_template(rr):
-                log("监控规则模板不存在，已跳过: %s" % rr.get("name", rr.get("id", "")))
-                continue
+                msg = "图标模板缺失：%s" % rr.get("name", rr.get("id", "规则"))
+                on_status(msg, None)
+                return ("error", "no_template")
             rules.append(rr)
+        group = dict(group)
+        group["rules"] = rules
         links = group["links"]
         if not rules:
-            on_status("监控组没有可用模板的规则", None)
-            return "empty"
+            on_status("监控组没有可用规则", None)
+            return ("error", "no_template")
+
         by_id = {r["id"]: r for r in rules}
+        node_has_input = any(actions_have_input(r.get("actions")) for r in rules)
+        if any(actions_have_input(l.get("actions")) for l in links):
+            node_has_input = True
+        if node_has_input:
+            ARBITER.claim(owner_id, set().union(*(ARBITER.keys_for_rule(r) for r in rules)))
         states = {r["id"]: RuleState() for r in rules}
-        link_states = {l["id"]: {"step": 0, "deadline": 0.0, "prev_hit": False} for l in links}
-        gseq = {"idx": 0, "deadline": 0.0}
-        t0 = time.perf_counter()
+        results = {r["id"]: MatchResult() for r in rules}
+        runtime = GroupRuntime()
+        tracker = PresenceTracker()
         policy = group.get("exec_policy") or exec_policy_from_group(group)
         run_mode = policy["run_mode"]
         timeout_ms = policy["timeout_ms"]
         on_timeout = policy["on_timeout"]
-        endless = run_mode == "continuous" and timeout_ms <= 0 and not group["stop_on_match"]
+        endless = run_mode == "continuous" and timeout_ms <= 0
         on_status("多图标监控启动：%d 条规则%s"
                   % (len(rules), " · 持续运行（需手动停止）" if endless else ""), None)
 
+        t0 = time.monotonic()
+        paused_total = 0.0
+        capture_failed_since = 0.0
+
         while not stop_event.is_set():
             if pause_event.is_set():
-                time.sleep(0.05)
+                pause_started = time.monotonic()
+                while pause_event.is_set() and not stop_event.is_set():
+                    time.sleep(0.05)
+                paused_total += time.monotonic() - pause_started
                 continue
+
             try:
                 frame = _grab_frame(region)
+                capture_failed_since = 0.0
             except Exception as exc:
-                on_status("监控抓屏失败: %s" % exc, None)
-                time.sleep(0.5)
+                now = time.monotonic()
+                if not capture_failed_since:
+                    capture_failed_since = now
+                    on_status("监控抓屏失败，正在重试: %s" % exc, None)
+                if now - capture_failed_since >= 3.0:
+                    on_status("抓屏连续失败 3 秒", None)
+                    return ("error", "capture_lost")
+                stop_event.wait(0.2)
                 continue
-            now = time.perf_counter() * 1000.0
-            results = {}
+
+            now = time.monotonic()
             for rule in rules:
+                rid = rule["id"]
+                st = states[rid]
                 if not rule.get("enabled", True):
-                    st = states[rule["id"]]
+                    st.present = False
                     st.hit_since = 0.0
                     st.miss_since = 0.0
-                    st.present = False
-                    st.streak = 0
                     st.presence_fires = 0
-                    results[rule["id"]] = MatchResult()
+                    st.prev_hit = False
+                    results[rid] = MatchResult()
                     continue
                 try:
                     res = match_rule(self.matcher, frame, region, rule, origin)
                 except Exception as exc:
-                    log("规则匹配失败 %s: %s" % (rule["name"], exc), "WARN")
-                    res = MatchResult()
-                results[rule["id"]] = res
-                st = states[rule["id"]]
-                if res.score >= rule["threshold"]:
-                    if st.hit_since == 0:
-                        st.hit_since = now
-                    st.miss_since = 0.0
-                    st.streak += 1
-                    st.last_match = res
-                else:
-                    if st.miss_since == 0:
-                        st.miss_since = now
-                    st.hit_since = 0.0
-                    st.streak = 0
+                    on_status("规则匹配失败：%s" % rule.get("name", rid), None)
+                    log("规则匹配失败 %s: %s" % (rule.get("name", rid), exc), "WARN")
+                    return ("error", "match_error")
+                results[rid] = res
+                st.score = float(res.score)
+                st.center = tuple(res.center)
+                st.last_res = res
+                tracker.update(rule, st, res.score >= rule["threshold"], now)
 
-            # 出现/消失沿用与后台规则相同的时间制语义：短暂漏帧不重置次数。
+            views = {}
             for rule in rules:
-                if not rule.get("enabled", True):
-                    continue
-                st = states[rule["id"]]
-                hit = results[rule["id"]].score >= rule["threshold"]
-                if (not st.present and hit and st.hit_since
-                        and (now - st.hit_since) >= rule["present_ms"]):
-                    st.present = True
-                elif (st.present and not hit and st.miss_since
-                      and (now - st.miss_since) >= rule["absent_ms"]):
-                    st.present = False
-                    st.presence_fires = 0
+                rid = rule["id"]
+                st = states[rid]
+                present = bool(st.present)
+                fire_ok = can_fire(rule, st, now)
+                if present and not (rule.get("actions") or []):
+                    fire_ok = False
+                exhausted = bool(present and not fire_ok and
+                                 int(rule.get("fires_per_present", 1) or 1) > 0 and
+                                 st.presence_fires >= int(rule.get("fires_per_present", 1) or 1))
+                views[rid] = RuleView(rid=rid, priority=int(rule.get("priority", 50) or 50),
+                                      order=rules.index(rule), present=present,
+                                      can_fire=fire_ok, score=float(st.score),
+                                      presence_exhausted=exhausted)
 
-            def eligible(rule):
-                st = states[rule["id"]]
-                if not rule.get("enabled", True) or not st.present:
-                    return False
-                fires = max(0, int(rule.get("fires_per_present", 1) or 0))
-                if fires and st.presence_fires >= fires:
-                    return False
-                if st.last_fire and (now - st.last_fire) < rule["cooldown_ms"]:
-                    return False
-                return True
-
-            def cand_rule(rule, res):
-                return {"kind": "rule", "executions": [(rule["actions"], res, rule["name"])],
-                        "priority": rule["priority"], "score": res.score,
-                        "order": rules.index(rule), "rules": [rule], "match": res}
-
-            candidates = []
-            linked = set()
-            for link in links:
-                linked.update(link["members"])
-            for idx, rule in enumerate(rules):
-                if rule["id"] in linked:
-                    continue
-                if eligible(rule) and results[rule["id"]].score >= rule["threshold"]:
-                    candidates.append(cand_rule(rule, results[rule["id"]]))
-
-            for link in links:
-                members = [by_id[r] for r in link["members"] if r in by_id and by_id[r].get("enabled", True)]
-                if not members:
-                    continue
-                typ = link["type"]
-                if typ == "exclusive":
-                    hits = [r for r in members
-                            if results[r["id"]].score >= r["threshold"] and eligible(r)]
-                    if hits:
-                        best = max(hits, key=lambda r: (r["priority"], results[r["id"]].score))
-                        candidates.append(cand_rule(best, results[best["id"]]))
-                elif typ == "all":
-                    ok = (all(results[r["id"]].score >= r["threshold"] for r in members)
-                          and all(eligible(r) for r in members))
-                    if ok:
-                        if link["actions"]:
-                            executions = [(link["actions"], results[members[0]["id"]], link["name"])]
-                        else:
-                            executions = [(r["actions"], results[r["id"]], r["name"]) for r in members]
-                        maxp = max(r["priority"] for r in members)
-                        candidates.append({"kind": "link", "executions": executions,
-                                           "priority": link["priority"] or maxp,
-                                           "score": max(results[r["id"]].score for r in members),
-                                           "order": rules.index(members[0]), "rules": members,
-                                           "match": results[members[0]["id"]]})
-                elif typ == "sequence":
-                    if link_states[link["id"]]["deadline"] and now > link_states[link["id"]]["deadline"]:
-                        link_states[link["id"]]["step"] = 0
-                        link_states[link["id"]]["deadline"] = 0.0
-                    step = link_states[link["id"]]["step"]
-                    if step >= len(members):
-                        step = 0
-                        link_states[link["id"]]["step"] = 0
-                    r = members[step]
-                    if results[r["id"]].score >= r["threshold"] and eligible(r):
-                        candidates.append(cand_rule(r, results[r["id"]]))
-                        link_states[link["id"]]["step"] = step + 1
-                        link_states[link["id"]]["deadline"] = now + (link["timeout_ms"] or 3000)
-
-            mode = group["match_mode"]
-            if mode == "priority":
-                candidates = candidates[:1]
-            elif mode == "all":
-                all_ok = all(results[r["id"]].score >= r["threshold"] for r in rules if r.get("enabled", True))
-                if not all_ok:
-                    candidates = []
-            elif mode == "sequence":
-                order = sorted(rules, key=lambda r: -r["priority"])
-                if gseq["idx"] >= len(order) or (gseq["deadline"] and now > gseq["deadline"]):
-                    gseq["idx"] = 0
-                if gseq["idx"] < len(order):
-                    r = order[gseq["idx"]]
-                    if results[r["id"]].score >= r["threshold"] and eligible(r):
-                        candidates = [cand_rule(r, results[r["id"]])]
-                        gseq["idx"] += 1
-                        gseq["deadline"] = now + 3000
-                    else:
-                        candidates = []
-                else:
-                    gseq["idx"] = 0
-                    candidates = []
-
-            candidates.sort(key=lambda c: (-c["priority"], -c["score"], c["order"]))
-            limit = group["max_actions_per_tick"]
-            if limit and limit > 0:
-                candidates = candidates[:limit]
-
+            fires = evaluate(views, links, group, runtime, now)
             fired_this = False
-            for cand in candidates:
+            cycle_complete = False
+            for fire in fires:
                 if stop_event.is_set():
                     break
-                if any(r.get("recheck", True) for r in cand["rules"]):
+                members = [by_id[rid] for rid in fire.member_rids if rid in by_id]
+                if not members:
+                    continue
+
+                if any(r.get("recheck", True) for r in members):
                     try:
                         f2 = _grab_frame(region)
-                        ok_all = True
-                        for r in cand["rules"]:
+                        checked = {}
+                        ok = True
+                        for r in members:
                             fr = match_rule(self.matcher, f2, region, r, origin)
+                            checked[r["id"]] = fr
                             if fr.score < r["threshold"]:
-                                ok_all = False
+                                ok = False
                                 break
-                        if not ok_all:
-                            on_status("规则失效，已跳过：%s" % " / ".join(r["name"] for r in cand["rules"]), None)
+                        if not ok:
+                            on_status("规则失效，已跳过：%s" % " / ".join(
+                                r.get("name", r["id"]) for r in members), None)
                             continue
-                        new_exec = []
-                        for (act, _m, _n), r in zip(cand["executions"], cand["rules"]):
-                            new_exec.append((act, match_rule(self.matcher, f2, region, r, origin), r["name"]))
-                        cand["executions"] = new_exec
+                        frame = f2
+                        for rid, fr in checked.items():
+                            results[rid] = fr
+                            states[rid].score = float(fr.score)
+                            states[rid].center = tuple(fr.center)
+                            states[rid].last_res = fr
                     except Exception:
                         pass
-                for actions, match, rule_name in cand["executions"]:
+
+                fire_keys = set()
+                for r in members:
+                    fire_keys.update(ARBITER.keys_for_rule(r))
+                window_ms = max([1000] + [max(0, int(r.get("cooldown_ms", 0) or 0))
+                                          for r in members])
+                recent = node_has_input and ARBITER.recent_background(fire_keys, window_ms)
+
+                executions = []
+                if fire.actions is not None:
+                    first = members[0]
+                    executions.append((list(fire.actions), results[first["id"]],
+                                       str(first.get("name", first["id"]))))
+                else:
+                    for r in members:
+                        acts = r.get("actions") or []
+                        if acts:
+                            executions.append((list(acts), results[r["id"]],
+                                               str(r.get("name", r["id"]))))
+
+                dispatched = False
+                input_dispatched = False
+                for actions, match, rule_name in executions:
                     if stop_event.is_set():
                         break
-                    ctx = ActionContext(rule_name, match, (int(origin[0]) + region[0], int(origin[1]) + region[1], region[2], region[3]), frame, script_dir,
-                                        cand["rules"][0])
-                    r = execute_actions(player, actions, ctx)
-                    if r == "stopped":
+                    if recent:
+                        actions = [a for a in actions
+                                   if str(a.get("type", "")).lower() not in INPUT_ACTION_TYPES]
+                    if not actions:
+                        continue
+                    ctx = ActionContext(rule_name, match,
+                                        (int(origin[0]) + region[0], int(origin[1]) + region[1],
+                                         region[2], region[3]),
+                                        frame, script_dir, members[0])
+                    status = execute_actions(player, actions, ctx)
+                    if status == "stopped":
                         return "stopped"
-                    if r == "stop_script":
+                    if status == "stop_script":
                         return "stop_script"
-                    if r == "stop_monitor":
+                    if status == "stop_monitor":
                         return "ok"
-                for r in cand["rules"]:
+                    if status == "input_busy":
+                        continue
+                    dispatched = True
+                    if actions_have_input(actions):
+                        input_dispatched = True
+
+                if not dispatched:
+                    continue
+                if input_dispatched:
+                    ARBITER.note_fire("script", fire_keys, True)
+
+                for r in members:
                     st = states[r["id"]]
                     st.last_fire = now
                     st.count += 1
                     st.presence_fires += 1
                     st.prev_hit = True
-                    on_status("命中：%s  score=%.3f  @(%d,%d)"
-                              % (r["name"], results[r["id"]].score,
-                                 results[r["id"]].center[0], results[r["id"]].center[1]), None)
-                    log("monitor rule=%s score=%.3f at=%s"
-                        % (r["name"], results[r["id"]].score, results[r["id"]].center))
+                    on_status("命中：%s  score=%.3f  @(%d,%d)" % (
+                        r.get("name", r["id"]), results[r["id"]].score,
+                        results[r["id"]].center[0], results[r["id"]].center[1]), None)
+                    log("monitor rule=%s score=%.3f at=%s" % (
+                        r.get("name", r["id"]), results[r["id"]].score,
+                        results[r["id"]].center))
+                commit(runtime, fire, now)
                 fired_this = True
-                if group["stop_on_match"]:
+                if fire.completes_cycle:
+                    cycle_complete = True
+
+            if run_mode == "once":
+                if str(group.get("match_mode", "any")) != "sequence" and fired_this:
+                    return "ok"
+                if str(group.get("match_mode", "any")) == "sequence" and cycle_complete:
                     return "ok"
 
-            for r in rules:
-                st = states[r["id"]]
-                st.prev_hit = results[r["id"]].score >= r["threshold"]
-
-            if run_mode == "once" and fired_this:
-                return "ok"
-            if timeout_ms > 0 and (time.perf_counter() - t0) * 1000.0 >= timeout_ms:
+            elapsed_ms = (time.monotonic() - t0 - paused_total) * 1000.0
+            if timeout_ms > 0 and elapsed_ms >= timeout_ms:
                 if on_timeout == "stop_script":
                     on_status("监控组超时，停止当前脚本", None)
                     return "stop_script"

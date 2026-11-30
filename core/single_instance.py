@@ -21,7 +21,7 @@ def _k32():
     return ctypes.WinDLL("kernel32", use_last_error=True)
 
 
-def create_primary_event() -> bool:
+def create_primary_event(name: str = EVENT_NAME) -> bool:
     """创建自动复位事件；应由已获得单实例锁的主进程调用。"""
     global _handle
     with _lock:
@@ -30,14 +30,14 @@ def create_primary_event() -> bool:
         k32 = _k32()
         k32.CreateEventW.restype = wt.HANDLE
         k32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
-        h = k32.CreateEventW(None, False, False, EVENT_NAME)
+        h = k32.CreateEventW(None, False, False, name)
         if not h:
             return False
         _handle = h
         return True
 
 
-def signal_primary() -> bool:
+def signal_primary(name: str = EVENT_NAME) -> bool:
     """由第二个进程唤醒已有实例。"""
     k32 = _k32()
     k32.OpenEventW.restype = wt.HANDLE
@@ -46,7 +46,7 @@ def signal_primary() -> bool:
     k32.SetEvent.argtypes = [wt.HANDLE]
     k32.CloseHandle.restype = wt.BOOL
     k32.CloseHandle.argtypes = [wt.HANDLE]
-    h = k32.OpenEventW(EVENT_MODIFY_STATE, False, EVENT_NAME)
+    h = k32.OpenEventW(EVENT_MODIFY_STATE, False, name)
     if not h:
         return False
     try:
@@ -55,10 +55,10 @@ def signal_primary() -> bool:
         k32.CloseHandle(h)
 
 
-def start_listener(callback) -> bool:
+def start_listener(callback, name: str = EVENT_NAME) -> bool:
     """启动已有主实例的事件监听；回调应只做线程安全投递。"""
     global _thread, _stop
-    if not create_primary_event():
+    if not create_primary_event(name):
         return False
     with _lock:
         if _thread is not None and _thread.is_alive():

@@ -48,7 +48,8 @@ def base_group(a, b, actions_a, actions_b, max_actions=1, run_mode="once", links
     return {
         "name": "test", "region": [0, 0, 360, 220], "poll_ms": 30,
         "match_mode": "any", "max_actions_per_tick": max_actions,
-        "run_mode": run_mode, "timeout_ms": 2000, "stop_on_match": False,
+        "exec_policy": {"run_mode": run_mode, "timeout_ms": 2000,
+                        "on_timeout": "continue"},
         "rules": [
             {"id": "a", "name": "A", "template": a, "threshold": 0.9,
              "priority": 100, "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,

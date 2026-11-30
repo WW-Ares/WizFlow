@@ -5,6 +5,7 @@ import datetime
 import copy
 import json
 import os
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -86,7 +87,7 @@ class RecordPageMixin:
         Tooltip(e, "录制鼠标轨迹的采样间隔，越小越密集")
         label(row, "ms（越小越密集）", 9).pack(side="left")
 
-        play = Card(cards, "回放", "脚本执行 / 监控节点")
+        play = Card(cards, "回放", "脚本执行 / 监控步骤")
         play.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         head = ctk.CTkFrame(play.body, fg_color="transparent")
         head.pack(fill="x")
@@ -234,6 +235,7 @@ class RecordPageMixin:
         self.script_path = path
         self.events = doc.events
         self._rebuild_events()
+        self._warn_legacy_nodes(self.events, path)
         self._toast("已加载 %s（%d 个事件）" % (path.name, len(self.events)), "ok")
         self.cfg.set("last_script", str(path))
         self.cfg.save()
@@ -246,6 +248,7 @@ class RecordPageMixin:
                 self.script_path = Path(last)
                 self.events = doc.events
                 self._rebuild_events()
+                self._warn_legacy_nodes(self.events, self.script_path)
                 self._refresh_scripts(select=self.script_path)
             except Exception:
                 pass
@@ -332,10 +335,10 @@ class RecordPageMixin:
             return self._draft
         return self.events
 
-    def _add_event(self, ev: dict):
+    def _add_event(self, ev: dict) -> bool:
         if getattr(self, "_editing", False):
             self._toast("编辑中不能录制，请先保存或退出编辑", "warn")
-            return
+            return False
         self.events.append(ev)
         self._insert_tree_row(len(self.events) - 1, ev)
         self._update_counts()
@@ -345,6 +348,7 @@ class RecordPageMixin:
             self.event_tree.selection_set(iid)
         except Exception:
             pass
+        return True
 
     def _selected(self) -> list[int]:
         try:
@@ -368,6 +372,24 @@ class RecordPageMixin:
         self.event_count_label.configure(text="%d 个事件%s" % (n, suffix))
         self.count_label.configure(text="事件 %d%s" % (n, suffix))
         self._update_hint()
+
+    def _warn_legacy_nodes(self, events, path=None):
+        if not any(isinstance(ev, dict) and str(ev.get("type", "")).lower() == "monitor"
+                   for ev in (events or [])):
+            return
+        key = str(Path(path).resolve()) if path else ""
+        seen = getattr(self, "_legacy_warned", None)
+        if seen is None:
+            seen = set()
+            self._legacy_warned = seen
+        if key in seen:
+            return
+        seen.add(key)
+        messagebox.showwarning(
+            "不支持的旧监控节点",
+            "当前脚本包含旧版 type=monitor 监控节点。\n"
+            "本版本不会执行这些节点，请在事件列表中删除或重新创建监控步骤。",
+            parent=self)
 
     def _node_dialog(self, ev=None):
         sdir = self.script_path.parent if self.script_path else SCRIPTS_DIR
@@ -536,28 +558,26 @@ class RecordPageMixin:
         ev = evs[i]
         typ = str(ev.get("type", "")).lower()
         if typ == "monitor_group":
-            node_group = normalize_monitor_group(copy.deepcopy(ev))
+            node_group = normalize_monitor_group(copy.deepcopy(ev), scope="node")
 
             def save_group(new):
                 updated = group_to_event(new)
                 updated["delay"] = float(ev.get("delay", 0) or 0)
                 if ev.get("note"):
                     updated["note"] = ev["note"]
-                for key in ("scheme_id", "scheme_name"):
+                for key in ("scheme_id", "scheme_name", "source"):
                     if ev.get(key):
                         updated[key] = ev[key]
                 evs[i] = updated
                 self._rebuild_events()
                 self._select_range(i, i)
-                self._toast("监控组节点已更新（未保存）", "ok")
+                self._toast("监控步骤已更新（未保存）", "ok")
 
-            self._show_page("monitor")
             if hasattr(self, "_open_rules_window"):
                 try:
-                    self._open_rules_window(group=node_group, on_save=save_group,
-                                            show_policy=True)
+                    self._open_rules_window(group=node_group, on_save=save_group)
                 except Exception as exc:
-                    self._toast("监控组节点编辑失败：%s" % exc, "error")
+                    self._toast("监控步骤编辑失败：%s" % exc, "error")
             return
         if typ == "monitor":
             events = self._node_dialog(ev)
@@ -566,7 +586,7 @@ class RecordPageMixin:
             evs[i:i + 1] = events
             self._rebuild_events()
             self._select_range(i, i + len(events) - 1)
-            self._toast("监控节点已更新（未保存）", "ok")
+            self._toast("监控步骤已更新（未保存）", "ok")
             return
         events = self._node_dialog(ev)
         if not events:
@@ -801,9 +821,12 @@ class RecordPageMixin:
         return True
 
     def start_script_by_path(self, path: Path, source: str = "规则") -> bool:
-        """按路径启动脚本；已在跑会先停止，用于后台规则切换。"""
+        """按路径启动脚本；若已有脚本运行，在后台线程完成切换。"""
         if getattr(self, "_editing", False):
             self._toast("%s：编辑模式下不切换脚本" % source, "warn")
+            return False
+        if getattr(self, "recording", False):
+            self._toast("%s：录制中不切换脚本" % source, "warn")
             return False
         try:
             doc = ScriptDoc.load(path)
@@ -811,12 +834,22 @@ class RecordPageMixin:
             self._toast("%s脚本加载失败：%s" % (source, exc), "error")
             return False
         if self.player.running:
-            self.player.stop()
-            self.player.wait_stopped(3.0)
+            self._toast("%s：正在切换脚本…" % source, "info")
+
+            def worker():
+                self.player.stop()
+                self.player.wait_stopped(3.0)
+                self.ui_queue.put(("autostart_script", Path(path), source, list(doc.events)))
+            threading.Thread(target=worker, name="wizflow-script-switch", daemon=True).start()
+            return True
+        return self._start_script_loaded(Path(path), list(doc.events), source)
+
+    def _start_script_loaded(self, path: Path, events: list[dict], source: str) -> bool:
         self.script_path = path
-        self.events = doc.events
+        self.events = list(events)
         self.player.current_script = path
         self._rebuild_events()
+        self._warn_legacy_nodes(self.events, path)
         self._refresh_scripts(select=path)
         try:
             loops = max(0, int(float(self.cfg.get("loop_count", 1) or 1)))
@@ -829,31 +862,11 @@ class RecordPageMixin:
         if not self.player.start(self.events, loops, speed, script_dir=path.parent):
             self._toast("%s：脚本启动失败" % source, "error")
             return False
+        self._sync_rule_engine_pause()
         self._refresh_hotkey_button_text()
         self._set_header("回放中", theme.ACCENT)
         self._append_play_log("%s启动：%s" % (source, path.name))
         return True
-
-    def _run_script_file(self, name: str):
-        name = (name or "").strip()
-        if not name:
-            return
-        if self.player.running:
-            self._toast("后台监控：主脚本正在运行，忽略启动新脚本", "warn")
-            return
-        path = Path(name)
-        if not path.is_absolute():
-            path = SCRIPTS_DIR / name
-        try:
-            doc = ScriptDoc.load(path)
-        except Exception as exc:
-            self._toast("后台监控脚本加载失败：%s" % exc, "error")
-            return
-        self.script_path = path
-        self.events = doc.events
-        self._rebuild_events()
-        self._toast("后台监控启动脚本：%s" % path.name, "ok")
-        self._toggle_play()
 
     def _stop_play(self):
         self.player.stop()
@@ -886,6 +899,9 @@ class RecordPageMixin:
             self._append_play_log("回放完成")
         elif reason == "stopped":
             self._append_play_log("已停止")
+        elif reason == "monitor_error":
+            self._set_header("监控错误", theme.DANGER)
+            self._append_play_log("监控错误：监控步骤已停止，详见日志")
         else:
             self._append_play_log("回放异常，详见日志")
 

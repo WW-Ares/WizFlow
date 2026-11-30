@@ -112,12 +112,6 @@ class MonitorProfile:
             "run_script": self.run_script, "script_anchor": list(self.script_anchor),
         }
 
-    def to_event(self) -> dict:
-        ev = self.to_dict()
-        ev["type"] = "monitor"
-        ev["delay"] = 0
-        return ev
-
     def valid(self) -> tuple[bool, str]:
         if len(self.region) != 4 or self.region[2] <= 0 or self.region[3] <= 0:
             return False, "请先框选监控区域"

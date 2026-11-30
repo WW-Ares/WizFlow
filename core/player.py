@@ -1,8 +1,6 @@
 """脚本回放 + 监控节点执行。
 
-在 KeymouseGo 事件基础上增加 type=monitor：
-轮询屏幕区域，匹配图标模板；命中后可点击匹配中心（位置同步），
-也可执行 on_match 子事件（坐标为相对匹配中心的偏移）。
+执行录制事件、等待、子脚本和 monitor_group 监控步骤。
 """
 from __future__ import annotations
 
@@ -15,13 +13,13 @@ from pathlib import Path
 from typing import Callable
 
 from config import ROOT
-from .capture import CaptureError, make_source
 from .actions import ActionContext, execute_actions
 from .hotkeys import parse_hotkey
 from .log import log
 from .monitor_rules import MonitorEngine
+from .input_broker import INPUT_BROKER
 from .script import ScriptDoc, describe_event, normalize_action
-from .screen import MatchResult, TemplateMatcher, grab, resolve_image_path  # noqa: F401  (tests monkeypatch grab)
+from .screen import TemplateMatcher
 from .winapi import (key_down, key_up, mouse_down, mouse_up, mouse_wheel,
                      set_cursor_pos)
 
@@ -30,11 +28,15 @@ class Player:
     def __init__(self, matcher: TemplateMatcher,
                  on_status: Callable[[str, float | None], None],
                  on_finished: Callable[[str], None],
-                 on_trace: Callable[[dict], None] | None = None) -> None:
+                 on_trace: Callable[[dict], None] | None = None,
+                 on_alert: Callable[[str, str], None] | None = None) -> None:
         self.matcher = matcher
         self.on_status = on_status
         self.on_finished = on_finished
         self.on_trace = on_trace or (lambda _trace: None)
+        self.on_alert = on_alert or (lambda _level, _text: None)
+        self._monitor_error_reason = ""
+        self._monitor_error_notified: set[str] = set()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._paused = threading.Event()
@@ -43,11 +45,14 @@ class Player:
         self._pressed_keys: set[tuple[int, bool]] = set()
         self.running = False
         self.paused = False
+        self.run_id = 0
+        self.finished_run_id = 0
         self.speed = 1.0
         self.dry_run = False
         self._script_dir = ROOT
         self._pause_reasons: set[str] = set()
         self._script_stack: list[Path] = []
+        self._script_local = threading.local()
         self.current_script: Path | None = None
         self._progress = 0.0
         self._total = 1
@@ -94,13 +99,21 @@ class Player:
             self._paused.clear()
             self._pause_reasons.clear()
             self.paused = False
-            self._script_stack = [self.current_script] if self.current_script else []
+            self._monitor_error_reason = ""
+            self._monitor_error_notified.clear()
+            stack = self._stack()
+            stack.clear()
+            if self.current_script:
+                stack.append(self.current_script)
             self.speed = min(10.0, max(0.1, float(speed or 1.0)))
             self._script_dir = Path(script_dir) if script_dir else ROOT
             self._progress = 0.0
             self._total = max(1, len(events))
             self.running = True
-            self._thread = threading.Thread(target=self._run, args=(list(events), int(loops)),
+            self.run_id += 1
+            run_id = self.run_id
+            self._thread = threading.Thread(target=self._run,
+                                            args=(list(events), int(loops), run_id),
                                             name="kmg-player", daemon=True)
             self._thread.start()
         return True
@@ -158,7 +171,7 @@ class Player:
             t.join(timeout=2.0)
 
     # ------------------------------------------------------------ thread
-    def _run(self, events: list[dict], loops: int) -> None:
+    def _run(self, events: list[dict], loops: int, run_id: int) -> None:
         reason = "finished"
         try:
             total_loops = loops if loops and loops > 0 else 10 ** 9
@@ -174,7 +187,7 @@ class Player:
                 self._trace_step_total = self._total
                 self._emit_trace("running", "第%d轮开始" % (idx + 1))
                 if not self._exec_events(events, None, top_level=True):
-                    reason = "stopped"
+                    reason = "monitor_error" if self._monitor_error_reason else "stopped"
                     break
             if reason == "finished" and self._stop.is_set():
                 reason = "stopped"
@@ -193,8 +206,12 @@ class Player:
             elif reason == "stopped":
                 self.on_status("已停止", None)
                 self._emit_trace("stopped", "已停止")
+            elif reason == "monitor_error":
+                self.on_status("监控错误", None)
+                self._emit_trace("error", self._monitor_error_reason or "监控错误")
             else:
                 self._emit_trace("error", "回放异常")
+            self.finished_run_id = run_id
             self.on_finished(reason)
 
     def _exec_events(self, events: list[dict], anchor: tuple[int, int] | None,
@@ -218,8 +235,8 @@ class Player:
                 if typ == "event":
                     self._exec_event(ev, anchor)
                 elif typ == "monitor":
-                    if not self._exec_monitor(ev):
-                        return False
+                    log("不支持的旧监控节点，已跳过: %s" % ev.get("name", ""), "WARN")
+                    self.on_status("不支持的旧监控节点，已跳过", None)
                 elif typ == "monitor_group":
                     if not self._exec_monitor_group(ev):
                         return False
@@ -234,14 +251,8 @@ class Player:
                     sp = self._resolve_path(str(ev.get("path", "") or ""))
                     if sp is None:
                         log("节点脚本不存在: %s" % ev.get("path", ""), "WARN")
-                    else:
-                        doc = ScriptDoc.load(sp)
-                        if ev.get("wait", True):
-                            if not self._exec_events(doc.events, anchor):
-                                return False
-                        else:
-                            threading.Thread(target=self._exec_events, args=(doc.events, anchor),
-                                             daemon=True).start()
+                    elif not self._run_sub_script(sp, anchor, bool(ev.get("wait", True))):
+                        return False
                 else:
                     log("跳过未知事件类型: %s" % typ, "WARN")
             except Exception as exc:
@@ -257,16 +268,22 @@ class Player:
         et = str(ev.get("event_type", "")).upper()
         at = str(ev.get("action_type", "")).lower()
         action = ev.get("action")
-        if et == "EM":
-            pos = normalize_action(action, anchor, bool(ev.get("anchor")))
-            self._mouse(at, pos)
-        elif et == "EK":
-            self._key(at, action)
-        elif et == "EX":
-            if at == "input":
-                self._type_text(str(action))
-        else:
-            log("未知 event_type: %s" % et, "WARN")
+        try:
+            with INPUT_BROKER.try_player() as acquired:
+                if not acquired:
+                    return
+                if et == "EM":
+                    pos = normalize_action(action, anchor, bool(ev.get("anchor")))
+                    self._mouse(at, pos)
+                elif et == "EK":
+                    self._key(at, action)
+                elif et == "EX":
+                    if at == "input":
+                        self._type_text(str(action))
+                else:
+                    log("未知 event_type: %s" % et, "WARN")
+        finally:
+            INPUT_BROKER.set_player_hold(bool(self._pressed_buttons or self._pressed_keys))
 
     def _mouse(self, at: str, pos: tuple[int, int] | None) -> None:
         parts = at.split()
@@ -331,216 +348,56 @@ class Player:
             log("文本输入失败: %s" % exc, "WARN")
 
     # ------------------------------------------------------------ monitor
-    def _resolve_template(self, name: str) -> str:
-        return resolve_image_path(name, (self._script_dir, ROOT))
 
-    def _exec_monitor(self, ev: dict) -> bool:
-        source = None
+    def _stack(self) -> list[Path]:
+        stack = getattr(self._script_local, "stack", None)
+        if stack is None:
+            stack = []
+            self._script_local.stack = stack
+        return stack
+
+    def _run_sub_script(self, sp: Path, anchor=None, wait: bool = True,
+                        shift_anchor=None) -> bool:
         try:
-            source = make_source(ev)
-            origin = source.origin
-            region = ev.get("region") or [0, 0, 0, 0]
-            if len(region) != 4 or int(region[2]) <= 0 or int(region[3]) <= 0:
-                self.on_status("监控事件区域无效: %s" % (region,), None)
-                return True
-            tpl = self._resolve_template(str(ev.get("template", "")))
-            name = str(ev.get("name", "监控"))
-            threshold = float(ev.get("threshold", 0.85))
-            poll_ms = int(ev.get("poll_ms", 150))
-            timeout_ms = int(ev.get("timeout_ms", 8000))
-            self.on_status("监控等待: %s  (%.2f 阈值)" % (name, threshold), self._progress)
-            wait_mode = str(ev.get("wait_mode", "timeout") or "timeout").lower()
-            if wait_mode == "once":
-                remaining_ms = 0.0
-            elif wait_mode == "forever":
-                remaining_ms = None
-            else:
-                wait_ms = int(ev.get("wait_ms", timeout_ms) or 0)
-                remaining_ms = 0.0 if wait_ms <= 0 else float(wait_ms)
-            matched = False
-            best_score = 0.0
-            frame = None
-            res = MatchResult()
-            multiscale = bool(ev.get("multiscale", True))
-            rgn = [int(v) for v in region]
-            while not self._stop.is_set():
-                if self._paused.is_set():
-                    time.sleep(0.05)
-                    continue
-                t0 = time.perf_counter()
-                frame = source.grab(rgn)
-                res = self.matcher.find(frame, tpl, threshold, multiscale)
-                res.x += int(origin[0]) + rgn[0]
-                res.y += int(origin[1]) + rgn[1]
-                best_score = max(best_score, res.score)
-                if res.score >= threshold:
-                    matched = True
-                    break
-                cost_ms = (time.perf_counter() - t0) * 1000.0
-                if remaining_ms is not None:
-                    remaining_ms -= cost_ms
-                    if remaining_ms <= 0:
-                        break
-                if not self._wait(poll_ms):
-                    break
-            if self._stop.is_set():
-                return False
-            if matched:
-                cx, cy = res.center
-                ox = int(ev.get("offset_x", 0))
-                oy = int(ev.get("offset_y", 0))
-                tx, ty = cx + ox, cy + oy
-                if "on_hit" in ev:
-                    self.on_status("监控命中: %s  score=%.3f  执行命中动作"
-                                   % (name, res.score), self._progress)
-                    log("monitor hit name=%s score=%.3f inline-actions" % (name, res.score))
-                    ctx = ActionContext(name, res, tuple(rgn), frame, self._script_dir, ev)
-                    status = execute_actions(self, ev.get("on_hit") or [], ctx)
-                    if status in ("stopped", "stop_script"):
-                        return False
-                    nested = ev.get("on_match") or []
-                    if nested:
-                        if not self._exec_events(nested, (cx, cy)):
-                            return False
-                    return True
-                if "hit_action" in ev:
-                    hit_action = str(ev.get("hit_action", "mouse"))
-                else:
-                    hit_action = "mouse" if bool(ev.get("click_sync", True)) else "script"
-                if hit_action == "mouse":
-                    mode = str(ev.get("click_mode", "follow"))
-                    if "hit_action" not in ev:
-                        mode = "follow"
-                    if mode == "fixed":
-                        tx = int(ev.get("fixed_x", 0))
-                        ty = int(ev.get("fixed_y", 0))
-                    elif mode == "follow":
-                        tx = cx + ox
-                        ty = cy + oy
-                    else:
-                        tx, ty = cx, cy
-                    rx = abs(int(ev.get("random_x", 0)))
-                    ry = abs(int(ev.get("random_y", 0)))
-                    if rx:
-                        tx += random.randint(-rx, rx)
-                    if ry:
-                        ty += random.randint(-ry, ry)
-                    button = str(ev.get("click_button", "left"))
-                    style = str(ev.get("click_style", "single"))
-                    hold = max(1, int(ev.get("hold_ms", 40)))
-                    if style in ("wheel", "wheel_up", "wheel_down"):
-                        if style == "wheel_up":
-                            direction = "up"
-                        elif style == "wheel_down":
-                            direction = "down"
-                        else:
-                            direction = str(ev.get("wheel_dir", "up")).lower()
-                        amount = max(1, int(ev.get("wheel_amount", 3)))
-                        interval = max(0, int(ev.get("wheel_interval_ms", 60)))
-                        delta = 120 if direction == "up" else -120
-                        self.on_status("监控命中: %s  score=%.3f  滚轮%s %d格 @(%d,%d)"
-                                       % (name, res.score, "上" if direction == "up" else "下",
-                                          amount, tx, ty), self._progress)
-                        log("monitor hit name=%s score=%.3f action=wheel dir=%s amount=%d at=%d,%d"
-                            % (name, res.score, direction, amount, tx, ty))
-                        if self.dry_run:
-                            self._move((tx, ty))
-                        else:
-                            set_cursor_pos(tx, ty)
-                        for _i in range(amount):
-                            if self._stop.is_set():
-                                return False
-                            if self._paused.is_set():
-                                while self._paused.is_set() and not self._stop.is_set():
-                                    time.sleep(0.05)
-                                if self._stop.is_set():
-                                    return False
-                            if not self.dry_run:
-                                mouse_wheel(delta)
-                            if interval and not self._wait(interval):
-                                return False
-                    else:
-                        self.on_status("监控命中: %s  score=%.3f  %s  @(%d,%d)"
-                                       % (name, res.score, style, tx, ty), self._progress)
-                        log("monitor hit name=%s score=%.3f action=%s at=%d,%d"
-                            % (name, res.score, style, tx, ty))
-                        if self.dry_run:
-                            self._move((tx, ty))
-                        else:
-                            set_cursor_pos(tx, ty)
-                            if style == "double":
-                                for i in range(2):
-                                    mouse_down(button)
-                                    time.sleep(max(1, hold) / 1000.0)
-                                    mouse_up(button)
-                                    if i == 0:
-                                        time.sleep(0.07)
-                            elif style == "long":
-                                mouse_down(button)
-                                time.sleep(max(1000, hold) / 1000.0)
-                                mouse_up(button)
-                            else:
-                                mouse_down(button)
-                                time.sleep(max(1, hold) / 1000.0)
-                                mouse_up(button)
-                elif hit_action == "key":
-                    combo = str(ev.get("key_combo", "") or "")
-                    hold = max(1, int(ev.get("key_hold_ms", 40)))
-                    self.on_status("监控命中: %s  score=%.3f  按键 %s"
-                                   % (name, res.score, combo), self._progress)
-                    log("monitor hit name=%s score=%.3f action=key combo=%s"
-                        % (name, res.score, combo))
-                    if not self._press_key_combo(combo, hold):
-                        return False
-                else:
-                    self.on_status("监控命中: %s  score=%.3f  执行脚本" % (name, res.score),
-                                   self._progress)
-                    log("monitor hit name=%s score=%.3f action=script" % (name, res.score))
-                nested = ev.get("on_match") or []
-                if nested:
-                    if not self._exec_events(nested, (cx, cy)):
-                        return False
-                run_script = str(ev.get("run_script", "") or "")
-                if run_script and (hit_action == "script" or "hit_action" not in ev):
-                    sp = self._resolve_path(run_script)
-                    if sp is None:
-                        self.on_status("同步脚本不存在: %s" % run_script, self._progress)
-                    else:
-                        try:
-                            doc = ScriptDoc.load(sp)
-                            anchor = ev.get("script_anchor") or []
-                            if len(anchor) == 2:
-                                dx, dy = cx - int(anchor[0]), cy - int(anchor[1])
-                                events = self._shift_events(doc.events, dx, dy)
-                                self.on_status("运行同步脚本: %s  偏移(%d,%d)" % (sp.name, dx, dy),
-                                               self._progress)
-                            else:
-                                events = doc.events
-                                self.on_status("运行脚本: %s" % sp.name, self._progress)
-                            if not self._exec_events(events, (cx, cy)):
-                                return False
-                        except Exception as exc:
-                            self.on_status("同步脚本执行失败: %s" % exc, None)
-            else:
-                self.on_status("监控超时/未命中: %s  best=%.3f" % (name, best_score), self._progress)
-                if "on_miss" in ev:
-                    fake = MatchResult(0.0, 0, 0, 0, 0, 1.0)
-                    ctx = ActionContext(name, fake, tuple(rgn), frame, self._script_dir, ev)
-                    status = execute_actions(self, ev.get("on_miss") or [], ctx)
-                    if status in ("stopped", "stop_script"):
-                        return False
-                    return True
-                nested = ev.get("on_timeout") or []
-                if nested:
-                    if not self._exec_events(nested, None):
-                        return False
+            resolved = sp.resolve()
+        except Exception:
+            resolved = sp
+        stack = self._stack()
+        if any(str(p) == str(resolved) for p in stack):
+            self.on_status("检测到脚本自引用，已跳过: %s" % sp.name, self._progress)
             return True
-        except CaptureError as exc:
-            self.on_status("抓屏源不可用: %s" % exc, None)
+        if len(stack) >= 4:
+            self.on_status("嵌套层级过深，已跳过: %s" % sp.name, self._progress)
             return True
+        try:
+            doc = ScriptDoc.load(sp)
+        except Exception as exc:
+            self.on_status("子脚本加载失败: %s" % exc, self._progress)
+            return True
+        events = list(doc.events)
+        if shift_anchor is not None and anchor is not None:
+            dx = int(anchor[0]) - int(shift_anchor[0])
+            dy = int(anchor[1]) - int(shift_anchor[1])
+            events = self._shift_events(events, dx, dy)
+        if not wait:
+            stack_seed = list(stack) + [Path(resolved)]
+
+            def worker():
+                self._script_local.stack = list(stack_seed)
+                try:
+                    self._exec_events(events, anchor)
+                finally:
+                    self._script_local.stack = []
+
+            threading.Thread(target=worker, name="wizflow-subscript", daemon=True).start()
+            return True
+        stack.append(Path(resolved))
+        self.on_status("运行子脚本: %s" % sp.name, self._progress)
+        try:
+            return self._exec_events(events, anchor)
         finally:
-            if source is not None:
-                source.close()
+            if stack:
+                stack.pop()
 
     def _exec_script_actions(self, actions, ctx=None) -> bool:
         """执行节点内的动作列表；返回 False 表示停止整个回放。"""
@@ -582,10 +439,11 @@ class Player:
                 resolved = sp.resolve()
             except Exception:
                 resolved = sp
-            if any((str(p) == str(resolved)) for p in self._script_stack):
+            stack = self._stack()
+            if any((str(p) == str(resolved)) for p in stack):
                 self.on_status("检测到脚本自引用，已跳过: %s" % sp.name, self._progress)
                 continue
-            if len(self._script_stack) >= 4:
+            if len(stack) >= 4:
                 self.on_status("嵌套层级过深，已跳过: %s" % sp.name, self._progress)
                 continue
             try:
@@ -599,14 +457,14 @@ class Player:
                 dx = int(ctx[0]) - int(anchor[0])
                 dy = int(ctx[1]) - int(anchor[1])
                 events = self._shift_events(events, dx, dy)
-            self._script_stack.append(Path(resolved))
+            stack.append(Path(resolved))
             self.on_status("运行子脚本: %s" % sp.name, self._progress)
             try:
                 if not self._exec_events(events, ctx):
                     return False
             finally:
-                if self._script_stack:
-                    self._script_stack.pop()
+                if stack:
+                    stack.pop()
         return True
 
     def _press_key_combo(self, combo: str, hold_ms: int = 40) -> bool:
@@ -661,6 +519,28 @@ class Player:
             log("多图标监控异常: %s | %s" % (exc, traceback.format_exc()), "ERROR")
             self.on_status("多图标监控异常: %s" % exc, None)
             return True
+        if isinstance(result, tuple) and len(result) == 2 and result[0] == "error":
+            reason = str(result[1] or "monitor_error")
+            self._monitor_error_reason = reason
+            labels = {
+                "invalid_region": "监控区域无效",
+                "capture_error": "抓屏源不可用",
+                "no_template": "图标模板缺失",
+                "capture_lost": "抓屏连续失败 3 秒",
+                "match_error": "规则匹配失败",
+            }
+            text = labels.get(reason, "监控错误：%s" % reason)
+            if reason not in self._monitor_error_notified:
+                self._monitor_error_notified.add(reason)
+                try:
+                    self.on_alert("error", text)
+                except Exception:
+                    pass
+            self.on_status(text, None)
+            self._trace_kind = "monitor"
+            self._emit_trace("error", text)
+            self._stop.set()
+            return False
         if result == "stopped":
             return False
         if result == "stop_script":
@@ -722,6 +602,7 @@ class Player:
         return not self._stop.is_set()
 
     def _release_all(self) -> None:
+        INPUT_BROKER.set_player_hold(False)
         if self.dry_run:
             self._pressed_buttons.clear()
             self._pressed_keys.clear()

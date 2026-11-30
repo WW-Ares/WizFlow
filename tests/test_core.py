@@ -290,10 +290,13 @@ def test_event_describe():
     d = describe_event({"type": "event", "event_type": "EK", "action_type": "key down",
                         "action": [65, "a", 0]})
     assert d["action"] == "按键按下" and d["params"] == "A", d
-    d = describe_event({"type": "monitor_group", "rules": [1, 2], "match_mode": "all",
-                        "run_mode": "continuous"})
-    assert d["kind"] == "监控组" and "2 条规则" in d["params"], d
-    assert "持续运行" in d["params"], d
+    d = describe_event({"type": "monitor_group",
+                        "rules": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}],
+                        "match_mode": "all",
+                        "exec_policy": {"run_mode": "continuous", "timeout_ms": 0,
+                                        "on_timeout": "continue"}})
+    assert d["kind"] == "监控步骤" and "2条规则" in d["params"], d
+    assert "全部满足" in d["params"] and "持续监控" in d["params"], d
     d = describe_event({"type": "wait", "ms": 500})
     assert d["kind"] == "等待" and "500" in d["params"], d
     return "mouse/key/group/wait cn ok"
@@ -923,16 +926,15 @@ def test_single_rule_insert_uses_once():
         def _rules(self):
             return [{"id": "r1", "name": "R1", "template": "icons/a.png",
                      "actions": [{"type": "click", "clicks": 1}]}]
-        def _insert_multi_group(self, group, persist=True):
+        def _insert_multi_group(self, group):
             captured.update(group)
-            captured["_persist"] = persist
 
     MonitorPageMixin._insert_rule(Fake(), "r1")
-    assert captured.get("run_mode") == "once", captured
-    assert captured.get("timeout_ms") == 8000, captured
+    assert "run_mode" not in captured, captured
+    assert "timeout_ms" not in captured, captured
+    assert captured.get("exec_policy", {}).get("run_mode") == "once", captured
+    assert captured.get("exec_policy", {}).get("timeout_ms") == 8000, captured
     assert captured.get("exec_policy", {}).get("on_timeout") == "continue", captured
-    assert captured.get("stop_on_match") is False, captured
-    assert captured.get("_persist") is False, captured
     return "single rule insert is one-shot"
 
 
@@ -1028,9 +1030,11 @@ def test_single_instance_activation_event():
     from core.single_instance import signal_primary, start_listener, stop_listener
 
     seen = threading.Event()
-    assert start_listener(seen.set), "listener failed to start"
+    import uuid
+    event_name = "WizFlow.Test." + uuid.uuid4().hex
+    assert start_listener(seen.set, name=event_name), "listener failed to start"
     try:
-        assert signal_primary(), "activation event signal failed"
+        assert signal_primary(name=event_name), "activation event signal failed"
         assert seen.wait(2.0), "activation callback not received"
     finally:
         stop_listener()
@@ -1053,16 +1057,68 @@ def test_execution_policy_defaults():
                                     exec_policy_from_group, normalize_exec_policy)
 
     assert normalize_exec_policy() == DEFAULT_EXEC_POLICY
-    legacy = exec_policy_from_group({"run_mode": "once", "timeout_ms": 0,
-                                     "stop_on_match": False})
-    assert legacy == {"run_mode": "once", "timeout_ms": 0, "on_timeout": "continue"}, legacy
-    group = {"run_mode": "continuous", "timeout_ms": 0}
+    nested = exec_policy_from_group({"exec_policy": {
+        "run_mode": "once", "timeout_ms": 0, "on_timeout": "continue"}})
+    assert nested == {"run_mode": "once", "timeout_ms": 0, "on_timeout": "continue"}, nested
+    group = {}
     apply_exec_policy(group, {"run_mode": "once", "timeout_ms": 3500,
                               "on_timeout": "stop_script"})
+    assert "run_mode" not in group and "timeout_ms" not in group, group
     assert group["exec_policy"]["run_mode"] == "once", group
     assert group["exec_policy"]["timeout_ms"] == 3500, group
     assert group["exec_policy"]["on_timeout"] == "stop_script", group
     return "execution policy defaults + legacy mapping ok"
+
+
+def test_control_char_key_names():
+    from app.event_editor import combo_from_action, pretty_combo
+    from core.hotkeys import parse_hotkey
+    from core.keynames import normalize_key_name
+
+    assert normalize_key_name(86, "\x16") == "v"
+    assert normalize_key_name(67, "\x03") == "c"
+    combo_v = combo_from_action([86, "\x16", 0])
+    combo_c = combo_from_action([67, "\x03", 0])
+    assert combo_v == "v" and combo_c == "c", (combo_v, combo_c)
+    assert pretty_combo(combo_v) == "V" and parse_hotkey(combo_v)
+    assert pretty_combo(combo_c) == "C" and parse_hotkey(combo_c)
+    return "Ctrl+V/C control characters normalize to V/C"
+
+
+def test_script_node_recursion_guard():
+    import json
+    tmp = Path(tempfile.mkdtemp(prefix="wf_rec_"))
+    path = tmp / "self.json"
+    path.write_text(json.dumps({
+        "format": "wizflow/1", "screen": [1920, 1080], "meta": {},
+        "scripts": [{"type": "script", "path": str(path), "delay": 0}]
+    }), encoding="utf-8")
+    statuses = []
+    p = Player(TemplateMatcher(), lambda t, _pr: statuses.append(t), lambda _r: None)
+    p.dry_run = True
+    assert p.start([{"type": "script", "path": str(path), "delay": 0}], 1, 20.0,
+                   script_dir=tmp)
+    wait_player(p)
+    assert any("自引用" in s for s in statuses), statuses
+    return "script node recursion guard"
+
+
+def test_monitor_error_stops_player():
+    alerts = []
+    reasons = []
+    p = Player(TemplateMatcher(), lambda *_a: None, reasons.append,
+               on_alert=lambda level, text: alerts.append((level, text)))
+    p.dry_run = True
+    ev = {"type": "monitor_group", "name": "bad", "delay": 0,
+          "region": [0, 0, 0, 0], "poll_ms": 20,
+          "exec_policy": {"run_mode": "once", "timeout_ms": 500,
+                          "on_timeout": "continue"},
+          "rules": [], "links": []}
+    assert p.start([ev], 1, 1.0)
+    wait_player(p)
+    assert reasons == ["monitor_error"], reasons
+    assert alerts and alerts[0][0] == "error", alerts
+    return "monitor error stops playback and alerts"
 
 
 def test_hud_trace_format():
@@ -1083,23 +1139,24 @@ def test_hud_trace_format():
 
 
 def main():
-    tests = [test_monitor_hit_and_anchor, test_monitor_timeout, test_monitor_click_modes,
-             test_monitor_key_action, test_hotkey_parse,
-             test_recorder_events, test_monitor_run_script_sync, test_keepalive_integrated,
+    tests = [test_hotkey_parse,
+             test_recorder_events, test_keepalive_integrated,
              test_crop_match,
              test_preview_conversion,
              test_event_describe, test_wait_and_script_node, test_parsec_bundle,
-             test_wheel_action, test_wheel_multi_action, test_keygrab_names,
+             test_wheel_multi_action, test_keygrab_names,
              test_monitor_profile_wheel_roundtrip, test_window_capture,
              test_supervisor_edges, test_pause_reasons,
-             test_inline_node_actions, test_background_rules, test_template_path_resolution,
+             test_background_rules, test_template_path_resolution,
              test_background_rule_modes, test_input_actions,
              test_window_geometry, test_hotkey_conflicts,
              test_standalone_modifier_roundtrip, test_mouse_click_delay_roundtrip,
              test_single_rule_insert_uses_once,
              test_hud_notice_click_collapse, test_vdd_residual_cleanup,
              test_single_instance_activation_event, test_player_trace_callback,
-             test_execution_policy_defaults, test_hud_trace_format]
+             test_execution_policy_defaults, test_hud_trace_format,
+             test_control_char_key_names, test_script_node_recursion_guard,
+             test_monitor_error_stops_player]
     failed = 0
     for fn in tests:
         try:

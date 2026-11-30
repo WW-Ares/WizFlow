@@ -12,6 +12,7 @@ from pynput import keyboard, mouse
 
 from .log import log
 from .winapi import EXTENDED_VKS, cursor_pos
+from .keynames import normalize_key_name
 
 _KEY_ALIASES = {
     "ctrl_l": "ctrl", "ctrl_r": "ctrl_r", "shift_l": "shift", "shift_r": "shift_r",
@@ -37,8 +38,7 @@ def _key_info(key) -> tuple[int, str, int]:
     except Exception:
         pass
     name = _KEY_ALIASES.get(name, name)
-    if not name:
-        name = "vk_%d" % vk
+    name = normalize_key_name(vk, name)
     extended = 1 if vk in EXTENDED_VKS else 0
     return vk, name, extended
 

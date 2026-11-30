@@ -11,15 +11,15 @@ from PIL import Image
 
 from config import ICONS_DIR, ROOT
 from core.actions import action_summary
-from core.monitor_rules import (apply_exec_policy, exec_policy_from_group,
-                                match_rule, normalize_link, normalize_monitor_group,
-                                normalize_rule, resolve_rule_templates)
+from core.monitor_rules import (exec_policy_from_group, match_rule,
+                                normalize_exec_policy, normalize_link,
+                                normalize_monitor_group, normalize_rule,
+                                resolve_rule_templates)
 from core.script import list_scripts
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from . import theme
 from .icon_crop_dialog import IconCropDialog
-from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .area_select_dialog import AreaSelectDialog
 from .window_icon import apply_window_icon
@@ -525,11 +525,13 @@ class ActionDialog(ctk.CTkToplevel):
 
 class RuleDialog(ctk.CTkToplevel):
     def __init__(self, master, rule=None, links=None, region_shot=None, region=None,
-                 default_name="规则", on_save=None, on_template_saved=None):
+                 default_name="规则", on_save=None, on_template_saved=None,
+                 scope="background"):
         super().__init__(master)
+        self.scope = "node" if scope == "node" else "background"
         self.on_save = on_save
         self.on_template_saved = on_template_saved
-        self.rule = normalize_rule(copy.deepcopy(rule or {}))
+        self.rule = normalize_rule(copy.deepcopy(rule or {}), scope=self.scope)
         if not rule:
             self.rule["name"] = default_name
         self.links = links or []
@@ -603,7 +605,7 @@ class RuleDialog(ctk.CTkToplevel):
         Tooltip(e_absent, "连续消失超过该时长才算消失（ms）；用于忽略短暂遮挡")
 
         label(grid, "轮询ms", 9, theme.MUTED).grid(row=2, column=0, sticky="w", pady=3)
-        poll_box = ctk.CTkFrame(grid, fg_color="transparent")
+        self.poll_box = poll_box = ctk.CTkFrame(grid, fg_color="transparent")
         poll_box.grid(row=2, column=1, sticky="w", padx=(6, 28), pady=3)
         self.poll_var = tk.StringVar(value=str(self.rule.get("poll_ms", 0)))
         e_poll = entry(poll_box, width=70, textvariable=self.poll_var)
@@ -657,6 +659,16 @@ class RuleDialog(ctk.CTkToplevel):
         Tooltip(self.btn_roi_pick, "只在框选的二级范围内搜索")
         self._refresh_roi_label()
 
+        if self.scope != "node":
+            from core.rule_eval import actions_have_input
+            self.yield_var = tk.BooleanVar(value=bool(self.rule.get("yield_to_script", True)))
+            if actions_have_input(self.actions):
+                yield_cb = ctk.CTkCheckBox(
+                    top, text="脚本监控同图案时让位", variable=self.yield_var,
+                    font=(theme.FONT, theme.fs(10)), checkbox_width=18, checkbox_height=18)
+                yield_cb.pack(anchor="w", padx=14, pady=(0, 6))
+                Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
+
         icon_row = ctk.CTkFrame(top, fg_color="transparent")
         icon_row.pack(fill="x", padx=14, pady=(0, 6))
         label(icon_row, "模板", 9, theme.MUTED, width=44, anchor="w").pack(side="left")
@@ -698,7 +710,7 @@ class RuleDialog(ctk.CTkToplevel):
         self.actions_scroll.pack(fill="both", expand=True)
         self._refresh_actions()
 
-        miss_card = Card(acts_row, "消失动作", "图标消失时按顺序执行")
+        self.miss_card = miss_card = Card(acts_row, "消失动作", "图标消失时按顺序执行")
         miss_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
         mbar = ctk.CTkFrame(miss_card.body, fg_color="transparent")
         mbar.pack(fill="x", pady=(0, 6))
@@ -722,6 +734,13 @@ class RuleDialog(ctk.CTkToplevel):
         ctk.CTkButton(bottom, text="取消", width=90, height=38, fg_color=theme.CARD2,
                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(11)),
                       command=self.destroy).pack(side="left", padx=(8, 0))
+
+        if self.scope == "node":
+            try:
+                self.poll_box.grid_remove()
+                self.miss_card.grid_remove()
+            except Exception:
+                pass
 
     def _refresh_roi_label(self):
         roi = self.roi or [0, 0, 0, 0]
@@ -992,7 +1011,10 @@ class RuleDialog(ctk.CTkToplevel):
         roi = self.roi
         if len(roi) == 4 and roi[2] > 0 and (roi[0] < 0 or roi[1] < 0):
             issues.append("二级范围坐标不能为负")
-        for title, acts in (("命中动作", self.actions), ("消失动作", self.miss_actions)):
+        action_groups = [("命中动作", self.actions)]
+        if self.scope != "node":
+            action_groups.append(("消失动作", self.miss_actions))
+        for title, acts in action_groups:
             for a in acts:
                 if (str(a.get("type")) == "script" and str(a.get("op", "run")) == "run"
                         and not a.get("path")):
@@ -1005,25 +1027,26 @@ class RuleDialog(ctk.CTkToplevel):
             text = "\n".join(issues[:6])
             if not messagebox.askyesno("保存前检查", text + "\n\n仍然保存吗？"):
                 return
-        r = normalize_rule(self.rule)
+        r = normalize_rule(self.rule, scope=self.scope)
         r["name"] = self.name_var.get().strip() or "规则"
         r["priority"] = int(float(self.priority_var.get() or 50))
         r["threshold"] = float(self.threshold_var.get())
         r["cooldown_ms"] = max(0, int(float(self.cooldown_var.get() or 0)))
-        r["miss_cooldown_ms"] = max(0, int(float(self.miss_cooldown_var.get() or 0)))
         r["present_ms"] = max(0, int(float(self.present_ms_var.get() or 0)))
         r["absent_ms"] = max(0, int(float(self.absent_ms_var.get() or 0)))
         r["fires_per_present"] = max(0, int(float(self.fires_var.get() or 0)))
-        r["fires_per_absence"] = max(0, int(float(self.miss_fires_var.get() or 0)))
-        r["poll_ms"] = max(0, int(float(self.poll_var.get() or 0)))
         r["enabled"] = bool(self.enabled_var.get())
         r["templates"] = list(self.templates)
-        r["template"] = self.templates[0] if self.templates else ""
         r["template_rect"] = list(self.template_rect)
         r["roi"] = list(self.roi)
         r["actions"] = list(self.actions)
-        r["resident"] = bool(self.resident_var.get()) and bool(r["enabled"])
-        r["miss_actions"] = list(self.miss_actions)
+        if self.scope != "node":
+            r["miss_cooldown_ms"] = max(0, int(float(self.miss_cooldown_var.get() or 0)))
+            r["fires_per_absence"] = max(0, int(float(self.miss_fires_var.get() or 0)))
+            r["poll_ms"] = max(0, int(float(self.poll_var.get() or 0)))
+            r["resident"] = bool(self.resident_var.get()) and bool(r["enabled"])
+            r["miss_actions"] = list(self.miss_actions)
+            r["yield_to_script"] = bool(getattr(self, "yield_var", tk.BooleanVar(value=True)).get())
         gname = self.group_var.get()
         if gname == "（独立）":
             r["group"] = ""
@@ -1094,6 +1117,10 @@ class LinkDialog(ctk.CTkToplevel):
         label(row, "超时(ms)", 10, theme.MUTED).pack(side="left", padx=(14, 0))
         self.timeout_var = tk.StringVar(value=str(self.link.get("timeout_ms", 3000)))
         entry(row, width=80, textvariable=self.timeout_var).pack(side="left", padx=4)
+        self.yield_var = tk.BooleanVar(value=bool(self.link.get("yield_to_script", True)))
+        ctk.CTkCheckBox(row, text="脚本同图案时让位", variable=self.yield_var,
+                        font=(theme.FONT, theme.fs(9)), checkbox_width=17,
+                        checkbox_height=17).pack(side="left", padx=(14, 0))
 
         label(self, "成员规则", 11, theme.TEXT).pack(anchor="w", padx=20, pady=(8, 4))
         self.member_vars = {}
@@ -1122,6 +1149,7 @@ class LinkDialog(ctk.CTkToplevel):
         d["priority"] = int(float(self.priority_var.get() or 50))
         d["timeout_ms"] = max(0, int(float(self.timeout_var.get() or 3000)))
         d["members"] = [rid for rid, var in self.member_vars.items() if var.get()]
+        d["yield_to_script"] = bool(self.yield_var.get())
         if self.on_save:
             self.on_save(d)
         self.destroy()
@@ -1130,32 +1158,46 @@ class LinkDialog(ctk.CTkToplevel):
         center_window(self)
 
 
-class RulesWindow(ctk.CTkToplevel):
-    def __init__(self, master, group, region_shot, region, on_save=None, on_insert=None,
-                 on_template_saved=None, show_policy=False):
+class RulesEditorBase(ctk.CTkToplevel):
+    def __init__(self, master, group, region_shot, region, on_save=None,
+                 on_template_saved=None, mode="global", scheme_hint=""):
         super().__init__(master)
+        self.mode = "node" if mode == "node" else "global"
         self.on_save = on_save
-        self.on_insert = on_insert
         self.on_template_saved = on_template_saved
-        self.show_policy = bool(show_policy)
-        self.group = normalize_monitor_group(copy.deepcopy(group or {}))
+        self.scheme_hint = str(scheme_hint or "")
+        self.group = normalize_monitor_group(copy.deepcopy(group or {}),
+                                             scope="node" if self.mode == "node" else "background")
         self.region_shot = region_shot
-        self.region = [int(v) for v in (region or [0, 0, 0, 0])]
-        self.group["region"] = list(self.region)
+        if self.mode == "node":
+            self.region = [int(v) for v in (self.group.get("region") or [0, 0, 0, 0])]
+        else:
+            self.region = [int(v) for v in (region or [0, 0, 0, 0])]
+            self.group["region"] = list(self.region)
         self.selected_rule_id = self.group["rules"][0]["id"] if self.group["rules"] else ""
-        self.title("多图标规则管理")
-        self.geometry("1120x800")
+        self.title("监控步骤 · 脚本副本" if self.mode == "node" else "规则库 · 全局")
+        self.geometry("1120x830" if self.mode == "node" else "1120x800")
         self.minsize(980, 680)
         self.configure(fg_color=theme.BG)
         self.transient(master)
         apply_window_icon(self)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self._close_window)
         self._build()
+        if self.mode == "node":
+            self.after(0, self._refresh_node_policy_label)
         self._refresh_rules()
         self._refresh_links()
         self.after(100, self._center)
 
     def _build(self):
+        if self.mode == "node":
+            source = self.scheme_hint or "当前方案"
+            hint = ctk.CTkLabel(
+                self,
+                text="监控步骤 · 脚本副本    来源：%s    修改只影响当前脚本，不影响规则库" % source,
+                height=30, anchor="w", fg_color=theme.CARD2, corner_radius=8,
+                text_color=theme.ACCENT, font=(theme.FONT, theme.fs(10), "bold"))
+            hint.pack(fill="x", padx=16, pady=(12, 0))
         top = ctk.CTkFrame(self, fg_color=theme.CARD, corner_radius=12)
         top.pack(fill="x", padx=16, pady=(14, 8))
         grid = ctk.CTkFrame(top, fg_color="transparent")
@@ -1164,7 +1206,7 @@ class RulesWindow(ctk.CTkToplevel):
         grid.grid_columnconfigure(3, weight=1)
         grid.grid_columnconfigure(5, weight=1)
 
-        label(grid, "方案名", 10, theme.MUTED).grid(row=0, column=0, sticky="w")
+        label(grid, "监控步骤名" if self.mode == "node" else "规则库名", 10, theme.MUTED).grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar(value=self.group.get("name", "监控组"))
         entry(grid, width=150, textvariable=self.name_var).grid(row=0, column=1, sticky="ew", padx=6)
         label(grid, "区域", 10, theme.MUTED).grid(row=0, column=2, sticky="w", padx=(10, 0))
@@ -1184,9 +1226,39 @@ class RulesWindow(ctk.CTkToplevel):
         self.max_var = tk.StringVar(value=str(self.group.get("max_actions_per_tick", 1)))
         entry(grid, width=60, textvariable=self.max_var).grid(row=1, column=3, sticky="w", padx=6)
         label(grid, "0=不限", 9).grid(row=1, column=4, sticky="w")
-        label(grid, "组宽限ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
-        self.grace_var = tk.StringVar(value=str(self.group.get("grace_ms", 600)))
-        entry(grid, width=70, textvariable=self.grace_var).grid(row=1, column=11, padx=6)
+        if self.mode == "background":
+            label(grid, "组宽限ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
+            self.grace_var = tk.StringVar(value=str(self.group.get("grace_ms", 600)))
+            entry(grid, width=70, textvariable=self.grace_var).grid(row=1, column=11, padx=6)
+        else:
+            label(grid, "单步超时ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
+            self.step_timeout_var = tk.StringVar(value=str(self.group.get("step_timeout_ms", 3000)))
+            entry(grid, width=70, textvariable=self.step_timeout_var).grid(row=1, column=11, padx=6)
+
+        if self.mode == "node":
+            policy = self.group.get("exec_policy") or exec_policy_from_group(self.group)
+            prow = ctk.CTkFrame(top, fg_color="transparent")
+            prow.pack(fill="x", padx=14, pady=(0, 10))
+            label(prow, "完成条件", 9, theme.MUTED).pack(side="left")
+            self.run_mode_var = tk.StringVar(
+                value="命中一次后完成" if policy.get("run_mode") == "once" else "持续监控")
+            ctk.CTkOptionMenu(
+                prow, variable=self.run_mode_var,
+                values=["命中一次后完成", "持续监控"], width=140, height=28,
+                fg_color=theme.CARD2, button_color=theme.LINE,
+                command=lambda _v: self._refresh_node_policy_label()).pack(side="left", padx=6)
+            self.policy_wait_label = label(prow, "命中等待上限", 9, theme.MUTED)
+            self.policy_wait_label.pack(side="left", padx=(12, 0))
+            self.node_timeout_var = tk.StringVar(value=str(policy.get("timeout_ms", 8000)))
+            entry(prow, width=80, textvariable=self.node_timeout_var).pack(side="left", padx=6)
+            label(prow, "ms", 9, theme.MUTED).pack(side="left")
+            label(prow, "超时后", 9, theme.MUTED).pack(side="left", padx=(12, 0))
+            self.after_timeout_var = tk.StringVar(
+                value="停止脚本" if policy.get("on_timeout") == "stop_script" else "继续下一步")
+            ctk.CTkOptionMenu(
+                prow, variable=self.after_timeout_var,
+                values=["继续下一步", "停止脚本"], width=120, height=28,
+                fg_color=theme.CARD2, button_color=theme.LINE).pack(side="left", padx=6)
 
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=16, pady=6)
@@ -1226,40 +1298,52 @@ class RulesWindow(ctk.CTkToplevel):
         bottom.pack(fill="x", padx=16, pady=(4, 12))
         self.status = label(bottom, "就绪", 9)
         self.status.pack(side="left")
-        if self.show_policy:
-            ctk.CTkButton(bottom, text="运行策略", width=110, height=38,
-                          fg_color=theme.CARD2, hover_color=theme.LINE,
-                          command=self._open_policy).pack(side="right", padx=6)
-        ctk.CTkButton(bottom, text="插入到当前脚本", width=150, height=38,
-                      fg_color=theme.ACCENT, text_color="#04121f",
-                      command=self._insert).pack(side="right", padx=6)
         ctk.CTkButton(bottom, text="预览执行顺序", width=120, height=38,
                       fg_color=theme.PURPLE, text_color="white",
                       command=self._preview_order).pack(side="right", padx=6)
-        ctk.CTkButton(bottom, text="保存规则集", width=120, height=38,
-                      fg_color=theme.OK, text_color="#04121f",
-                      command=self._save).pack(side="right", padx=6)
-        ctk.CTkButton(bottom, text="关闭", width=80, height=38, fg_color=theme.CARD2,
-                      hover_color=theme.LINE, command=self.destroy).pack(side="right")
+        if self.mode == "node":
+            ctk.CTkButton(bottom, text="应用到步骤", width=150, height=38,
+                          fg_color=theme.ACCENT, text_color="#04121f",
+                          command=self._apply_to_node).pack(side="right", padx=6)
+            ctk.CTkButton(bottom, text="取消", width=80, height=38, fg_color=theme.CARD2,
+                          hover_color=theme.LINE, command=self._close_window).pack(side="right")
+        else:
+            ctk.CTkButton(bottom, text="保存", width=120, height=38,
+                          fg_color=theme.OK, text_color="#04121f",
+                          command=self._save).pack(side="right", padx=6)
+            ctk.CTkButton(bottom, text="关闭", width=80, height=38, fg_color=theme.CARD2,
+                          hover_color=theme.LINE, command=self._close_window).pack(side="right")
 
     def _b(self, parent, text, cmd, width, color=theme.CARD2, fg=theme.TEXT):
         return ctk.CTkButton(parent, text=text, command=cmd, width=width, height=28,
                              fg_color=color, hover_color=theme.LINE, text_color=fg,
                              font=(theme.FONT, theme.fs(9))).pack(side="left", padx=2)
 
+    def _refresh_node_policy_label(self):
+        if getattr(self, "mode", "") != "node" or not hasattr(self, "policy_wait_label"):
+            return
+        self.policy_wait_label.configure(
+            text="命中等待上限" if self.run_mode_var.get() == "命中一次后完成" else "最长监控时间")
+
     def _collect(self):
-        g = normalize_monitor_group(self.group)
+        g = normalize_monitor_group(self.group, scope="node" if self.mode == "node" else "background")
         g["name"] = self.name_var.get().strip() or "监控组"
         g["region"] = list(self.region)
         g["poll_ms"] = max(20, int(float(self.poll_var.get() or 150)))
         g["match_mode"] = MATCH_DISP.get(self.mode_var.get(), "any")
         g["max_actions_per_tick"] = max(0, int(float(self.max_var.get() or 0)))
-        apply_exec_policy(g, exec_policy_from_group(self.group))
-        g["stop_on_match"] = bool(self.group.get("stop_on_match", False))
-        g["grace_ms"] = max(0, int(float(self.grace_var.get() or 600)))
         g["rules"] = self.group["rules"]
         g["links"] = self.group["links"]
-        return normalize_monitor_group(g)
+        if self.mode == "node":
+            g["step_timeout_ms"] = max(0, int(float(self.step_timeout_var.get() or 3000)))
+            g["exec_policy"] = normalize_exec_policy({
+                "run_mode": "once" if self.run_mode_var.get() == "命中一次后完成" else "continuous",
+                "timeout_ms": max(0, int(float(self.node_timeout_var.get() or 0))),
+                "on_timeout": "stop_script" if self.after_timeout_var.get() == "停止脚本" else "continue",
+            })
+            return normalize_monitor_group(g, scope="node")
+        g["grace_ms"] = max(0, int(float(self.grace_var.get() or 600)))
+        return normalize_monitor_group(g, scope="background")
 
     def _refresh_rules(self):
         box = self.rules_scroll.inner
@@ -1352,9 +1436,28 @@ class RulesWindow(ctk.CTkToplevel):
                   10, theme.TEXT, anchor="w").pack(anchor="w", padx=8, pady=(4, 0))
             label(row, "成员：%s   P%d" % (members or "无", l.get("priority", 50)),
                   9, theme.MUTED, anchor="w").pack(anchor="w", padx=8, pady=(0, 4))
+            member_rules = [by_id[x] for x in l.get("members", []) if x in by_id]
+            mixed_resident = self.mode == "global" and any(
+                not r.get("resident", False) for r in member_rules)
+            if mixed_resident:
+                warn = label(row, "后台成员不完整：请全部设为常驻", 9, theme.DANGER, anchor="w")
+                warn.pack(anchor="w", padx=8, pady=(0, 4))
             ctk.CTkButton(row, text="编辑", width=44, height=22, fg_color=theme.CARD,
                           command=lambda lid=l["id"]: self._edit_link(lid)).pack(
                 side="right", padx=4, pady=2)
+            if mixed_resident:
+                def all_resident(lid=l["id"]):
+                    ids = set(next((x.get("members") or [] for x in self.group["links"]
+                                    if x.get("id") == lid), []))
+                    for r in self.group["rules"]:
+                        if r.get("id") in ids:
+                            r["enabled"] = True
+                            r["resident"] = True
+                    self._refresh_rules()
+                    self._refresh_links()
+                ctk.CTkButton(row, text="全部设为常驻", width=92, height=22,
+                              fg_color=theme.CARD, command=all_resident).pack(
+                    side="right", padx=4, pady=2)
         self.links_scroll.capture_wheel()
 
     def _select(self, rid):
@@ -1369,7 +1472,8 @@ class RulesWindow(ctk.CTkToplevel):
     def _add_rule(self):
         RuleDialog(self, None, self.group["links"], self.region_shot, self.region,
                    default_name="规则%d" % (len(self.group["rules"]) + 1),
-                   on_save=self._save_rule, on_template_saved=self.on_template_saved)
+                   on_save=self._save_rule, on_template_saved=self.on_template_saved,
+                   scope="node" if self.mode == "node" else "background")
 
     def _edit_rule(self, rid=None):
         rid = rid or self.selected_rule_id
@@ -1378,10 +1482,11 @@ class RulesWindow(ctk.CTkToplevel):
             return
         RuleDialog(self, r, self.group["links"], self.region_shot, self.region,
                    on_save=lambda nr: self._save_rule(nr, rid),
-                   on_template_saved=self.on_template_saved)
+                   on_template_saved=self.on_template_saved,
+                   scope="node" if self.mode == "node" else "background")
 
     def _save_rule(self, r, old_id=None):
-        r = normalize_rule(r)
+        r = normalize_rule(r, scope="node" if self.mode == "node" else "background")
         if old_id:
             for i, x in enumerate(self.group["rules"]):
                 if x["id"] == old_id:
@@ -1400,7 +1505,8 @@ class RulesWindow(ctk.CTkToplevel):
             self.group["rules"].append(r)
         self._apply_membership(r["id"], r.get("group", ""))
         self.selected_rule_id = r["id"]
-        self.group = normalize_monitor_group(self.group)
+        self.group = normalize_monitor_group(
+            self.group, scope="node" if self.mode == "node" else "background")
         self._refresh_rules()
         self._refresh_links()
 
@@ -1529,34 +1635,51 @@ class RulesWindow(ctk.CTkToplevel):
         text = " → ".join("%s(P%d,%.2f)" % (r["name"], r["priority"], s.score) for r, s in hits)
         self.status.configure(text="本轮顺序：" + text, text_color=theme.OK)
 
-    def _open_policy(self):
-        dlg = MonitorPolicyDialog(
-            self, title="监控节点运行策略", rule_name=self.name_var.get() or "监控组",
-            policy=exec_policy_from_group(self.group), confirm_text="应用",
-            on_save=self._apply_policy)
-        self.wait_window(dlg)
-
-    def _apply_policy(self, policy):
-        apply_exec_policy(self.group, policy)
-        self.status.configure(text="运行策略已更新，保存后写入脚本节点",
-                              text_color=theme.OK)
-
     def _save(self):
         self.group = self._collect()
         if self.on_save:
             self.on_save(self.group)
-        self.status.configure(text="规则集已保存：%d 条规则" % len(self.group["rules"]),
+        self.status.configure(text="规则库已保存：%d 条规则" % len(self.group["rules"]),
                               text_color=theme.OK)
 
-    def _insert(self):
+    def _close_window(self):
+        if self.mode == "node":
+            if not messagebox.askyesno("关闭监控步骤", "未应用的修改将全部丢弃，确定关闭？"):
+                return
+        self.destroy()
+
+    def _apply_to_node(self):
         self.group = self._collect()
-        if self.on_insert:
-            self.on_insert(self.group)
-        self.status.configure(text="已插入当前脚本", text_color=theme.OK)
+        if self.on_save:
+            self.on_save(self.group)
+        self.destroy()
 
     def _center(self):
         center_window(self)
 
+
+class GlobalRulesWindow(RulesEditorBase):
+    def __init__(self, master, group, region_shot, region, on_save=None,
+                 on_template_saved=None):
+        super().__init__(master, group, region_shot, region, on_save=on_save,
+                         on_template_saved=on_template_saved, mode="global")
+
+
+class NodeRulesWindow(RulesEditorBase):
+    def __init__(self, master, node, on_apply=None, scheme_hint=""):
+        group = normalize_monitor_group(copy.deepcopy(node or {}), scope="node")
+        shot = None
+        try:
+            from core.capture import make_source
+            src = make_source(group)
+            try:
+                shot = src.grab(group["region"])
+            finally:
+                src.close()
+        except Exception:
+            shot = None
+        super().__init__(master, group, shot, group.get("region") or [0, 0, 0, 0],
+                         on_save=on_apply, mode="node", scheme_hint=scheme_hint)
 
 
 class IconPickerDialog(ctk.CTkToplevel):
@@ -1587,7 +1710,7 @@ class IconPickerDialog(ctk.CTkToplevel):
             files.extend(ICONS_DIR.glob(ext))
         files = sorted(set(files), key=lambda p: p.stat().st_mtime, reverse=True)
         if not files:
-            label(scroll, "图标库为空，请先在区域监控里抓取图标", 10, theme.MUTED).pack(
+            label(scroll, "图标库为空，请先在后台监控里抓取图标", 10, theme.MUTED).pack(
                 anchor="w", padx=8, pady=8)
             return
         for i, path in enumerate(files):
