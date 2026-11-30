@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "WizFlow"
 APP_ID = "WizFlow.Desktop"
-APP_VERSION = "1.9.7"
+APP_VERSION = "2.0.0"
 
 
 def app_dir() -> Path:

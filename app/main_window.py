@@ -11,7 +11,7 @@ from pathlib import Path
 from tkinter import messagebox
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageGrab, ImageTk
 
 from config import (APP_NAME, APP_VERSION, ICONS_DIR, LOGS_DIR,
                     ROOT, SCRIPTS_DIR, Config, asset_path)
@@ -33,7 +33,7 @@ from core.winapi import is_admin, set_awake
 from .page_monitor import MonitorPageMixin
 from .page_record import RecordPageMixin
 from .page_settings import SettingsPageMixin
-from .widgets import Pill, ScrollPage
+from .widgets import Pill
 
 
 class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
@@ -112,14 +112,14 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.tray: TrayIcon | None = None
         self._quitting = False
         self.recording = False
-        self._build_hud()
-        self._build_tray()
-
-        self._refresh_scripts()
-        self._refresh_icons()
-        self._load_last_script()
+        self._restore_snapshot = None
+        self._restore_overlay = None
+        self._restore_photo = None
+        self._initial_data_ready = False
+        self._deferred_shell_ready = False
+        self._refresh_scripts_pending = True
         self.after(80, self._pump)
-        self.after(350, self._startup)
+        self.after(1, self._ensure_initial_data)
         self.after(3000, self._watch_dpi)
 
         if os.environ.get("KMGPRO_UITEST") == "1":
@@ -224,16 +224,92 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.content.grid_rowconfigure(0, weight=1)
         self.content.grid_columnconfigure(0, weight=1)
         self.pages: dict[str, ctk.CTkFrame] = {}
-        self._build_record_page()
-        self._build_monitor_page()
-        self._build_settings_page()
-        self._show_page("record")
+        self.page = ""
+        self._page_ready: set[str] = set()
+        self._building_pages: set[str] = set()
+        self._page_builders = {
+            "record": self._build_record_page,
+            "monitor": self._build_monitor_page,
+            "settings": self._build_settings_page,
+        }
+        self._building_page_background = False
+        self._preload_pages: set[str] = set()
+        self._build_page("record", activate=True)
+        # 监控页和设置页在首次进入时渐进构建；构建一次后常驻并直接切层。
 
     def _new_page(self):
-        """页面容器：内容超出时才显示横 / 竖滚动条。"""
-        page = ScrollPage(self.content)
+        """固定铺满内容区的主页面，不启用页面级滚动条。"""
+        page = ctk.CTkFrame(self.content, fg_color=theme.BG)
         page.grid(row=0, column=0, sticky="nsew")
-        return page, page.inner
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+        if getattr(self, "_building_page_background", False):
+            page.grid_remove()
+        return page, page
+
+    def _build_page(self, key: str, activate: bool = False, preload: bool = False):
+        if key in self._page_ready:
+            if activate:
+                self._show_page(key)
+            return self.pages.get(key)
+        if key in self._building_pages:
+            if activate:
+                self._show_page(key)
+            return self.pages.get(key)
+        builder = self._page_builders.get(key)
+        if builder is None:
+            return None
+        async_build = key in ("record", "monitor", "settings")
+        if preload and not activate:
+            self._preload_pages.add(key)
+        self._building_page_background = False
+        try:
+            if async_build:
+                self._building_pages.add(key)
+            builder()
+            frame = self.pages.get(key)
+            if async_build:
+                if activate and frame is not None:
+                    self._show_page(key)
+                elif frame is not None:
+                    current = self.pages.get(self.page)
+                    if current is not None:
+                        current.tkraise()
+                return frame
+            self._page_ready.add(key)
+            if frame is not None:
+                frame.grid()
+                if activate:
+                    self._show_page(key)
+                else:
+                    frame.grid_remove()
+            return frame
+        except Exception:
+            self._building_pages.discard(key)
+            log("页面构建失败 %s: %s" % (key, traceback.format_exc()), "ERROR")
+            return None
+        finally:
+            self._building_page_background = False
+
+    def _finish_page_build(self, key: str):
+        self._building_pages.discard(key)
+        self._page_ready.add(key)
+        frame = self.pages.get(key)
+        if frame is not None:
+            frame.grid()
+            if self.page != key:
+                current = self.pages.get(self.page)
+                if current is not None:
+                    current.tkraise()
+        self._preload_pages.discard(key)
+        if key == "monitor" and getattr(self, "_icons_refresh_pending", False):
+            self._icons_refresh_pending = False
+            self.after(120, self._refresh_icons)
+        if key == "record":
+            self.after(1, self._ensure_initial_data)
+        if key == "settings":
+            self._refresh_parsec_status()
+            self._refresh_vd_status()
 
     def _build_statusbar(self):
         bar = ctk.CTkFrame(self, fg_color=theme.BG2, corner_radius=0, height=28)
@@ -282,24 +358,47 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                 self._pause_scene_preview()
             except Exception:
                 pass
+        frame = self.pages.get(key)
+        if frame is None:
+            frame = self._build_page(key, activate=True)
+            return
         for k, b in self.nav.items():
             b.configure(fg_color=theme.CARD2 if k == key else "transparent",
                         text_color=theme.ACCENT if k == key else theme.MUTED)
-        for k, frame in self.pages.items():
-            try:
-                if k == key:
-                    frame.grid()
-                else:
-                    frame.grid_remove()
-            except Exception:
-                pass
-        self.page = key
+        # 三页保持在同一网格中，仅提升当前页层级，避免反复 unmap/map
+        # 引发整页布局和 CustomTkinter Canvas 重绘。
         try:
-            frame = self.pages.get(key)
-            if frame is not None:
-                self.after(120, frame.fill_height)
+            frame.grid()
+            frame.tkraise()
         except Exception:
             pass
+        self.page = key
+
+    def _ensure_initial_data(self):
+        if getattr(self, "_initial_data_ready", False):
+            return
+        if "record" not in getattr(self, "_page_ready", set()):
+            self.after(20, self._ensure_initial_data)
+            return
+        self._initial_data_ready = True
+        if getattr(self, "_refresh_scripts_pending", False):
+            self._refresh_scripts_pending = False
+            self._refresh_scripts()
+        self._load_last_script()
+        self.after(0, self._build_deferred_shell)
+        self.after(40, self._refresh_icons)
+        self.after(80, self._startup)
+        self.after(1500, lambda: self._build_page("monitor", preload=True))
+        self.after(3000, lambda: self._build_page("settings", preload=True))
+
+    def _build_deferred_shell(self):
+        if getattr(self, "_deferred_shell_ready", False):
+            return
+        self._deferred_shell_ready = True
+        if self.hud is None:
+            self._build_hud()
+        if self.tray is None:
+            self._build_tray()
 
     def _toast(self, msg: str, level: str = "info"):
         color = {"info": theme.MUTED, "ok": theme.OK, "warn": theme.WARN,
@@ -406,16 +505,73 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             log("托盘创建失败: %s" % exc, "WARN")
             self.tray = None
 
-    def _restore_window(self):
+    def _capture_restore_snapshot(self):
+        """关闭到托盘前缓存窗口画面，恢复时先显示快照，掩盖 Tk 重绘。"""
         try:
-            self.deiconify()
-            self.state("normal")
-            self.lift()
-            self.focus_force()
-            self.attributes("-topmost", True)
-            self.after(200, lambda: self.attributes("-topmost", False))
+            if not self.winfo_viewable():
+                return
+            self.update_idletasks()
+            x, y = int(self.winfo_rootx()), int(self.winfo_rooty())
+            w, h = int(self.winfo_width()), int(self.winfo_height())
+            img = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
+            self._restore_snapshot = (img, (x, y, w, h))
+        except Exception:
+            self._restore_snapshot = None
+
+    def _show_restore_snapshot(self):
+        snap = getattr(self, "_restore_snapshot", None)
+        if not snap:
+            return None
+        try:
+            img, (x, y, w, h) = snap
+            overlay = tk.Toplevel(self)
+            overlay.overrideredirect(True)
+            overlay.configure(bg=theme.BG)
+            overlay.attributes("-topmost", True)
+            overlay.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            photo = ImageTk.PhotoImage(img)
+            lab = tk.Label(overlay, image=photo, bd=0, highlightthickness=0, bg=theme.BG)
+            lab.pack(fill="both", expand=True)
+            overlay.update_idletasks()
+            overlay.lift()
+            self._restore_overlay = overlay
+            self._restore_photo = photo
+            return overlay
+        except Exception:
+            self._restore_overlay = None
+            self._restore_photo = None
+            return None
+
+    def _hide_restore_snapshot(self):
+        try:
+            if self._restore_overlay is not None:
+                self._restore_overlay.destroy()
         except Exception:
             pass
+        self._restore_overlay = None
+        self._restore_photo = None
+        self._restore_snapshot = None
+
+    def _restore_window(self):
+        self._show_restore_snapshot()
+        try:
+            self.deiconify()
+            if self.state() != "normal":
+                self.state("normal")
+            self.lift()
+            self.attributes("-topmost", True)
+            self.after(20, self._finish_window_restore)
+        except Exception:
+            self._hide_restore_snapshot()
+
+    def _finish_window_restore(self):
+        try:
+            self.focus_force()
+            self.attributes("-topmost", False)
+            # 快照保留到真实窗口完成一轮重绘后再移除，避免恢复时先闪白。
+            self.after(180, self._hide_restore_snapshot)
+        except Exception:
+            self._hide_restore_snapshot()
 
     def _handle_tray(self, action: str):
         if action == "show":
@@ -475,9 +631,12 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.ui_queue.put(("player_trace", trace))
 
     def _pump(self):
+        started = time.perf_counter()
+        processed = 0
         try:
-            for _ in range(200):
+            while processed < 200 and (time.perf_counter() - started) < 0.008:
                 msg = self.ui_queue.get_nowait()
+                processed += 1
                 kind = msg[0]
                 if kind == "record_event":
                     self._add_event(msg[1])
@@ -498,6 +657,15 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
                     self._on_vd_result(msg[1])
                 elif kind == "vdd":
                     self._on_parsec_result(msg[1], msg[2] if len(msg) > 2 else "")
+                elif kind == "parsec_status":
+                    self._apply_parsec_status(
+                        msg[1] if len(msg) > 1 else {},
+                        msg[2] if len(msg) > 2 else {},
+                        msg[3] if len(msg) > 3 else "")
+                elif kind == "keepalive_status":
+                    self._apply_vd_status(
+                        msg[1] if len(msg) > 1 else {},
+                        msg[2] if len(msg) > 2 else "")
                 elif kind == "toast":
                     self._toast(msg[1], msg[2] if len(msg) > 2 else "info")
                 elif kind == "tray":
@@ -518,7 +686,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             pass
         except Exception as exc:
             log("UI 队列异常: %s" % exc, "ERROR")
-        self.after(60, self._pump)
+        pending = not self.ui_queue.empty()
+        self.after(16 if pending else 60, self._pump)
 
     # ================================================================ 热键
     def _start_hotkeys(self):
@@ -678,14 +847,16 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             self.rules_engine.start()
         self.after(3000, self._watch_rules_engine)
         if bool(self.cfg.get("vdisplay_parsec", False)):
-            self.parsec_status.configure(text="状态：正在启动虚拟屏…", text_color=theme.WARN)
+            if hasattr(self, "parsec_status"):
+                self.parsec_status.configure(text="状态：正在启动虚拟屏…", text_color=theme.WARN)
             threading.Thread(target=self._enable_parsec_bg, daemon=True).start()
-        else:
+        elif hasattr(self, "parsec_status"):
             self._refresh_parsec_status()
         if bool(self.cfg.get("vdisplay", False)):
-            self.vd_status.configure(text="状态：正在开启会话保活…", text_color=theme.WARN)
+            if hasattr(self, "vd_status"):
+                self.vd_status.configure(text="状态：正在开启会话保活…", text_color=theme.WARN)
             threading.Thread(target=self._enable_vd_bg, daemon=True).start()
-        else:
+        elif hasattr(self, "vd_status"):
             self._refresh_vd_status()
 
     def _enable_vd_bg(self):
@@ -697,6 +868,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self.ui_queue.put(("vd", "__off__"))
 
     def _on_vd_result(self, payload: str):
+        if not hasattr(self, "vd_status"):
+            return
         if payload == "__off__":
             self.vd_status.configure(text="状态：未启用（内置会话保活已停止）",
                                      text_color=theme.MUTED)
@@ -761,10 +934,13 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self._save_window_rect()
         if not self._quitting:
             if self.tray is None:
+                self._build_tray()
+            if self.tray is None:
                 # 托盘不可用时直接退出，避免窗口消失后无法恢复
                 self._quitting = True
             else:
                 # 关闭按钮 -> 最小化到托盘，不退出
+                self._capture_restore_snapshot()
                 try:
                     self.withdraw()
                 except Exception:
@@ -775,7 +951,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         try:
             if not getattr(self, "_editing", False):
                 self._save_script(silent=True) if self.events and self.script_path else None
-            self._sync_profile()
+            if hasattr(self, "capture_var"):
+                self._sync_profile()
         except Exception:
             log("退出保存异常: %s" % traceback.format_exc(), "ERROR")
         try:
@@ -860,7 +1037,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             self.update()
         except Exception:
             pass
-        self.after(500, lambda p=page: self._ui_smoke_capture(p))
+        delay = {"record": 500, "monitor": 2400, "settings": 1900}.get(page, 1200)
+        self.after(delay, lambda p=page: self._ui_smoke_capture(p))
 
     def _ui_smoke_capture(self, page: str):
         try:

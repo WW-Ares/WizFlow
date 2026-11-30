@@ -114,6 +114,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         self._thumb_img = None
         self._tpl_thumb_img = None
         self._region_picker_active = False
+        self._group_preview = None
 
         self.title("编辑节点" if event else "新增节点")
         self.geometry("760x720")
@@ -442,133 +443,156 @@ class EventEditorDialog(ctk.CTkToplevel):
         ev = self.event
         self.vars["name"] = tk.StringVar(value=str(ev.get("name", "监控1")))
 
-        basic_card = Card(self.body, "节点信息", "节点名称和延迟")
-        basic_card.pack(fill="x", padx=4, pady=(6, 4))
-        basic = basic_card.body
-        row = self._row(basic)
-        self._field_label(row, "节点名称")
-        self._entry(row, 220, self.vars["name"], mono=False).pack(side="left")
+        card = ctk.CTkFrame(self.body, fg_color=theme.CARD, corner_radius=14,
+                            border_width=1, border_color=theme.LINE)
+        card.pack(fill="x", padx=4, pady=(6, 4))
+        box = ctk.CTkFrame(card, fg_color="transparent")
+        box.pack(fill="x", padx=14, pady=8)
 
-        scope_card = Card(self.body, "监控区域", "先框选要监控的屏幕区域")
-        scope_card.pack(fill="x", padx=4, pady=4)
-        scope = scope_card.body
+        def row():
+            frame = ctk.CTkFrame(box, fg_color="transparent")
+            frame.pack(fill="x", pady=2)
+            return frame
+
+        def section(text):
+            ctk.CTkLabel(
+                box, text=text, anchor="w",
+                font=(theme.FONT, theme.fs(11), "bold"),
+                text_color=theme.TEXT).pack(fill="x", pady=(6, 1))
+
+        head = row()
+        ctk.CTkLabel(head, text="监控目标", anchor="w",
+                     font=(theme.FONT, theme.fs(14), "bold"),
+                     text_color=theme.TEXT).pack(side="left")
+        label(head, "节点名称", 10, theme.MUTED, width=58, anchor="e").pack(
+            side="left", padx=(18, 5))
+        self._entry(head, 220, self.vars["name"], mono=False).pack(side="left")
+
+        section("监控区域")
         region = ev.get("region") or [0, 0, 0, 0]
-        row = self._row(scope)
-        self._field_label(row, "区域坐标")
+        region_row = row()
+        label(region_row, "区域", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
         for key, val in zip(("rx", "ry", "rw", "rh"), region):
-            label(row, {"rx": "X", "ry": "Y", "rw": "宽", "rh": "高"}[key], 10, theme.MUTED).pack(
-                side="left", padx=(4, 2))
+            label(region_row, {"rx": "X", "ry": "Y", "rw": "宽", "rh": "高"}[key],
+                  9, theme.MUTED).pack(side="left", padx=(3, 2))
             self.vars[key] = tk.StringVar(value=str(int(val)))
-            e = self._entry(row, 62, self.vars[key])
-            e.pack(side="left")
-            e.bind("<FocusOut>", lambda _e: self._refresh_monitor_thumb())
-        row = self._row(scope)
-        self._field_label(row, "操作")
-        ctk.CTkButton(row, text="框选区域", width=84, height=30, fg_color=theme.ACCENT,
-                      hover_color=theme.ACCENT2, text_color="#04121f",
-                      font=(theme.FONT, theme.fs(10), "bold"),
-                      command=self._pick_monitor_region).pack(side="left", padx=(4, 6))
-        ctk.CTkButton(row, text="刷新预览", width=78, height=30, fg_color=theme.CARD2,
-                      hover_color=theme.LINE, font=(theme.FONT, theme.fs(10)),
+            ent = self._entry(region_row, 58, self.vars[key])
+            ent.pack(side="left")
+            ent.bind("<FocusOut>", lambda _e: self._refresh_monitor_thumb())
+        ctk.CTkButton(region_row, text="框选区域", width=80, height=28,
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT2,
+                      text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
+                      command=self._pick_monitor_region).pack(side="left", padx=(8, 4))
+        ctk.CTkButton(region_row, text="刷新", width=54, height=28,
+                      fg_color=theme.CARD2, hover_color=theme.LINE,
+                      font=(theme.FONT, theme.fs(9)),
                       command=self._refresh_monitor_thumb).pack(side="left")
-        row = self._row(scope)
-        self._field_label(row, "区域预览")
-        self.thumb_label = ctk.CTkLabel(row, text="点击「刷新预览」查看监控区域",
-                                        font=(theme.FONT, theme.fs(10)),
-                                        text_color=theme.MUTED, width=520, height=120,
-                                        fg_color=theme.CARD, corner_radius=8)
-        self.thumb_label.pack(side="left")
 
-        icon_card = Card(self.body, "目标图标", "区域确定后，再选择或框选要等待的图标")
-        icon_card.pack(fill="x", padx=4, pady=4)
-        icon = icon_card.body
-        row = self._row(icon)
-        self._field_label(row, "图标")
+        preview_row = row()
+        label(preview_row, "画面预览", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        self.thumb_label = ctk.CTkLabel(
+            preview_row, text="框选后自动预览", font=(theme.FONT, theme.fs(9)),
+            text_color=theme.MUTED, width=280, height=58,
+            fg_color=theme.CARD2, corner_radius=7)
+        self.thumb_label.pack(side="left")
+        label(preview_row, "区域坐标可手动微调", 9, theme.MUTED).pack(side="left", padx=(10, 0))
+
+        section("目标图标")
+        icon_row = row()
+        label(icon_row, "目标图标", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        self.tpl_thumb_label = ctk.CTkLabel(
+            icon_row, text="无图", font=(theme.FONT, theme.fs(9)),
+            text_color=theme.MUTED, width=64, height=46,
+            fg_color=theme.CARD2, corner_radius=7)
+        self.tpl_thumb_label.pack(side="left", padx=(0, 6))
         tpl = str(ev.get("template", "") or "")
         shown = Path(tpl).name if tpl else "（未选择）"
         self.vars["template"] = tk.StringVar(value=shown)
         self._tpl_path = tpl
-        ctk.CTkOptionMenu(row, variable=self.vars["template"],
+        ctk.CTkOptionMenu(icon_row, variable=self.vars["template"],
                           values=["（未选择）"] + self._monitor_names,
-                          width=240, height=30, fg_color=theme.CARD,
+                          width=190, height=28, fg_color=theme.CARD2,
                           button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
-                          font=(theme.FONT, theme.fs(11)),
+                          font=(theme.FONT, theme.fs(10)),
                           command=self._on_template_pick).pack(side="left")
-        ctk.CTkButton(row, text="浏览…", width=74, height=30, fg_color=theme.CARD2,
-                      hover_color=theme.LINE, font=(theme.FONT, theme.fs(10)),
-                      command=self._browse_template).pack(side="left", padx=6)
-        ctk.CTkButton(row, text="从画面圈选", width=96, height=30, fg_color=theme.OK,
-                      hover_color="#16a34a", text_color="#04121f",
-                      font=(theme.FONT, theme.fs(10), "bold"),
+        ctk.CTkButton(icon_row, text="浏览", width=56, height=28,
+                      fg_color=theme.CARD2, hover_color=theme.LINE,
+                      font=(theme.FONT, theme.fs(9)),
+                      command=self._browse_template).pack(side="left", padx=5)
+        ctk.CTkButton(icon_row, text="画面圈选", width=82, height=28,
+                      fg_color=theme.OK, hover_color="#16a34a",
+                      text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
                       command=self._capture_monitor_template).pack(side="left")
-        row = self._row(icon)
-        self._field_label(row, "图标预览")
-        self.tpl_thumb_label = ctk.CTkLabel(row, text="未选择图标",
-                                            font=(theme.FONT, theme.fs(10)),
-                                            text_color=theme.MUTED, width=120, height=90,
-                                            fg_color=theme.CARD, corner_radius=8)
-        self.tpl_thumb_label.pack(side="left")
-        params = ctk.CTkFrame(row, fg_color="transparent")
-        params.pack(side="left", padx=(14, 0))
-        for key, text, default in (("threshold", "阈值", 0.85),
-                                   ("poll", "轮询", 150)):
-            label(params, text, 10, theme.MUTED).pack(side="left", padx=(4, 2))
-            self.vars[key] = tk.StringVar(value="%g" % float(ev.get(key, default) or default))
-            self._entry(params, 70, self.vars[key]).pack(side="left", padx=(0, 10))
 
-        policy_card = Card(self.body, "运行设置", "命中后的行为和时间上限")
-        policy_card.pack(fill="x", padx=4, pady=4)
-        policy = policy_card.body
-        row = self._row(policy)
-        self._field_label(row, "命中后")
+        match_row = row()
+        label(match_row, "匹配参数", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        label(match_row, "阈值", 9, theme.MUTED).pack(side="left", padx=(0, 3))
+        self.vars["threshold"] = tk.StringVar(
+            value="%g" % float(ev.get("threshold", 0.85) or 0.85))
+        self._entry(match_row, 66, self.vars["threshold"]).pack(side="left")
+        label(match_row, "轮询", 9, theme.MUTED).pack(side="left", padx=(14, 3))
+        self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
+        self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
+        label(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
+
+        section("运行设置")
+        run_row = row()
+        label(run_row, "命中后", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
         self.run_mode_var = tk.StringVar(value="完成当前步骤")
         ctk.CTkOptionMenu(
-            row, variable=self.run_mode_var,
-            values=["完成当前步骤", "保持监控"], width=130, height=28,
+            run_row, variable=self.run_mode_var,
+            values=["完成当前步骤", "保持监控"], width=126, height=28,
             fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(10)),
+            font=(theme.FONT, theme.fs(9)),
             command=lambda _v: self._refresh_monitor_policy_fields()).pack(side="left")
-        row = self._row(policy)
-        self._field_label(row, "时间上限")
+        label(run_row, "时间上限", 9, theme.MUTED).pack(side="left", padx=(14, 4))
         self.time_limit_mode_var = tk.StringVar(value="最多等待")
         self.time_limit_menu = ctk.CTkOptionMenu(
-            row, variable=self.time_limit_mode_var,
-            values=["最多等待", "不限时"], width=110, height=28,
+            run_row, variable=self.time_limit_mode_var,
+            values=["最多等待", "不限时"], width=98, height=28,
             fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(10)),
+            font=(theme.FONT, theme.fs(9)),
             command=lambda _v: self._refresh_monitor_policy_fields())
         self.time_limit_menu.pack(side="left")
         self.time_limit_var = tk.StringVar(value="8000")
-        self.time_limit_entry = self._entry(row, 90, self.time_limit_var)
-        self.time_limit_entry.pack(side="left", padx=8)
-        self.time_limit_unit = label(row, "ms", 10, theme.MUTED)
+        self.time_limit_entry = self._entry(run_row, 78, self.time_limit_var)
+        self.time_limit_entry.pack(side="left", padx=(6, 2))
+        self.time_limit_unit = label(run_row, "ms", 9, theme.MUTED)
         self.time_limit_unit.pack(side="left")
-        row = self._row(policy)
-        self._field_label(row, "超时后")
+
+        timeout_row = row()
+        label(timeout_row, "超时后", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
         self.after_timeout_var = tk.StringVar(value="继续下一步")
         ctk.CTkOptionMenu(
-            row, variable=self.after_timeout_var,
-            values=["继续下一步", "停止当前脚本"], width=130, height=28,
+            timeout_row, variable=self.after_timeout_var,
+            values=["继续下一步", "停止当前脚本"], width=126, height=28,
             fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(10))).pack(side="left")
+            font=(theme.FONT, theme.fs(9))).pack(side="left")
+        label(timeout_row, "到达时间上限仍未命中时执行未命中动作", 9, theme.MUTED).pack(
+            side="left", padx=(14, 0))
 
         action_row = ctk.CTkFrame(self.body, fg_color="transparent")
-        action_row.pack(fill="x", padx=4, pady=(10, 4))
+        action_row.pack(fill="x", padx=4, pady=(6, 4))
         action_row.grid_columnconfigure(0, weight=1, uniform="monitor_actions")
         action_row.grid_columnconfigure(1, weight=1, uniform="monitor_actions")
 
-        hit_card = Card(action_row, "命中动作", "图标命中后按顺序执行")
-        hit_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-        self.hit_actions = ActionList(hit_card.body, ev.get("on_hit"), height=100, inline=True)
-        self.hit_actions.pack(fill="x")
+        def action_box(column, title, actions, attr):
+            box_frame = ctk.CTkFrame(action_row, fg_color=theme.CARD, corner_radius=12,
+                                     border_width=1, border_color=theme.LINE)
+            box_frame.grid(row=0, column=column, sticky="nsew",
+                           padx=(0, 5) if column == 0 else (5, 0))
+            ctk.CTkLabel(box_frame, text=title, anchor="w",
+                         font=(theme.FONT, theme.fs(10), "bold"),
+                         text_color=theme.TEXT).pack(
+                fill="x", padx=10, pady=(7, 0))
+            widget = ActionList(box_frame, actions, height=48, inline=True)
+            widget.pack(fill="x", padx=8, pady=(2, 7))
+            setattr(self, attr, widget)
 
-        miss_card = Card(action_row, "未命中 / 超时动作", "到达时间上限仍未命中时执行")
-        miss_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-        self.timeout_actions = ActionList(miss_card.body, ev.get("on_miss"), height=100, inline=True)
-        self.timeout_actions.pack(fill="x")
+        action_box(0, "命中动作", ev.get("on_hit"), "hit_actions")
+        action_box(1, "未命中 / 超时动作", ev.get("on_miss"), "timeout_actions")
 
         self._refresh_monitor_policy_fields()
-        self._hint("先选监控区域，再选目标图标。脚本内节点不能暂停/停止当前脚本；超时动作只在到达时间上限时执行。")
         self.after(150, self._refresh_monitor_thumb)
         self.after(180, self._refresh_tpl_thumb)
 
@@ -621,19 +645,22 @@ class EventEditorDialog(ctk.CTkToplevel):
         except Exception:
             pass
 
+        try:
+            self.grab_release()
+        except Exception:
+            pass
         self.update_idletasks()
         self.withdraw()
 
         def hide_main():
             if root is None:
                 return
+            # 使用 withdraw 而非 iconify：部分 Windows 环境下，主窗口 iconify
+            # 后全屏框选层虽然可见，但无法收到鼠标事件。
             try:
-                root.iconify()
+                root.withdraw()
             except Exception:
-                try:
-                    root.withdraw()
-                except Exception:
-                    pass
+                pass
 
         def restore():
             try:
@@ -648,6 +675,7 @@ class EventEditorDialog(ctk.CTkToplevel):
                 self.deiconify()
                 self.lift()
                 self.focus_force()
+                self.grab_set()
             except Exception:
                 pass
             self._region_picker_active = False
@@ -668,12 +696,32 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.after(120, hide_main)
         self.after(280, open_picker)
 
+    def _set_preview_image(self, widget, ref_attr, image):
+        # CTkLabel.configure 会先处理 text、后处理 image。先换图并保留新引用，
+        # 再清空占位文字，避免旧 CTkImage 被释放后 Tk 仍引用已删除的 pyimage。
+        widget.configure(image=image)
+        setattr(self, ref_attr, image)
+        widget.configure(text="")
+
+    def _clear_preview_image(self, widget, ref_attr, text):
+        try:
+            widget._label.configure(image="")
+        except Exception:
+            pass
+        try:
+            widget.configure(image=None)
+        except Exception:
+            pass
+        setattr(self, ref_attr, None)
+        widget.configure(text=text)
+
     def _refresh_monitor_thumb(self):
         if not hasattr(self, "thumb_label"):
             return
         region = self._monitor_region()
         if not region:
-            self.thumb_label.configure(text="未设置监控区域", image=None)
+            self._clear_preview_image(
+                self.thumb_label, "_thumb_img", "未设置监控区域")
             return
         try:
             frame = grab(tuple(region))
@@ -681,19 +729,20 @@ class EventEditorDialog(ctk.CTkToplevel):
                 raise ValueError("空画面")
             from PIL import Image
             pil = to_ctk_image(frame)
-            pil.thumbnail((320, 120), Image.LANCZOS)
+            pil.thumbnail((280, 58), Image.LANCZOS)
             cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
-            self._thumb_img = cimg
-            self.thumb_label.configure(image=cimg, text="")
+            self._set_preview_image(self.thumb_label, "_thumb_img", cimg)
         except Exception as exc:
-            self.thumb_label.configure(text="预览失败：%s" % exc, image=None)
+            self._clear_preview_image(
+                self.thumb_label, "_thumb_img", "预览失败：%s" % exc)
 
     def _refresh_tpl_thumb(self):
         if not hasattr(self, "tpl_thumb_label"):
             return
         path = str(self._tpl_path or "")
         if not path:
-            self.tpl_thumb_label.configure(text="未选择图标", image=None)
+            self._clear_preview_image(
+                self.tpl_thumb_label, "_tpl_thumb_img", "未选择图标")
             return
         try:
             img = load_image(Path(path))
@@ -701,12 +750,12 @@ class EventEditorDialog(ctk.CTkToplevel):
                 raise ValueError("无法读取")
             from PIL import Image
             pil = to_ctk_image(img)
-            pil.thumbnail((120, 90), Image.LANCZOS)
+            pil.thumbnail((64, 46), Image.LANCZOS)
             cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
-            self._tpl_thumb_img = cimg
-            self.tpl_thumb_label.configure(image=cimg, text="")
+            self._set_preview_image(self.tpl_thumb_label, "_tpl_thumb_img", cimg)
         except Exception:
-            self.tpl_thumb_label.configure(text="图标读取失败", image=None)
+            self._clear_preview_image(
+                self.tpl_thumb_label, "_tpl_thumb_img", "图标读取失败")
 
     def _capture_monitor_template(self):
         region = self._monitor_region()
@@ -750,9 +799,51 @@ class EventEditorDialog(ctk.CTkToplevel):
 
     def _build_group(self):
         n = len(self.event.get("rules") or [])
-        self._hint("监控组（多规则）用于在一个脚本步骤中配置多条图标规则、触发条件和规则关系。")
-        self._hint("当前共 %d 条规则。规则编辑请双击事件列表中的监控步骤；本窗口只修改延迟和备注。" % n)
-        self._hint("本窗口只修改延迟和备注。")
+        self._hint("监控组用于在一个脚本步骤中配置多条图标规则、触发条件和规则关系。")
+        if self.event:
+            self._hint("当前共 %d 条规则。点击下方按钮编辑现有监控组。" % n)
+        else:
+            self._hint("新建监控组至少需要一条规则，点击下方按钮开始配置。")
+        row = self._row()
+        self._field_label(row, "规则配置")
+        button_text = "+ 添加第一条规则" if n == 0 else "编辑监控组规则"
+        self.group_button = ctk.CTkButton(
+            row, text=button_text, width=160, height=30,
+            fg_color=theme.ACCENT, text_color="#04121f",
+            font=(theme.FONT, theme.fs(10), "bold"),
+            command=self._open_group_editor)
+        self.group_button.pack(side="left", padx=(4, 0))
+        status = ("当前已配置 %d 条规则。" % n if n else
+                  "尚未配置规则。至少添加一条规则后才能创建监控组。")
+        self.group_status_label = label(
+            self.body, status, 9, theme.OK if n else theme.MUTED,
+            anchor="w", wraplength=560)
+        self.group_status_label.pack(fill="x", padx=4, pady=(6, 0))
+
+    def _open_group_editor(self):
+        from .rules_window import NodeRulesWindow
+        holder = {}
+        initial = self._group_preview or (self.event if self.event else {})
+
+        def applied(group):
+            holder["group"] = group
+
+        dlg = NodeRulesWindow(self, initial, on_apply=applied,
+                              scheme_hint="编辑监控步骤" if self.event else "新建监控步骤")
+        self.wait_window(dlg)
+        if "group" not in holder:
+            return
+        self._group_preview = holder["group"]
+        if self.event:
+            updated = group_to_event(self._group_preview)
+            updated["note"] = self.event.get("note", "")
+            self.event = updated
+        count = len(self._group_preview.get("rules") or [])
+        self.group_button.configure(text="编辑监控组规则")
+        suffix = "，点击「确定」创建监控组节点" if not initial or not self.event else ""
+        self.group_status_label.configure(
+            text="已配置 %d 条规则%s。" % (count, suffix),
+            text_color=theme.OK if count else theme.WARN)
 
     def _build_script(self):
         names = [p.name for p in list_scripts()]
@@ -935,20 +1026,17 @@ class EventEditorDialog(ctk.CTkToplevel):
             return [group_to_event(group)]
 
         if kind == KIND_GROUP:
-            if not self.event:
-                from .rules_window import NodeRulesWindow
-                holder = {}
-
-                def applied(group):
-                    holder["group"] = group
-
-                dlg = NodeRulesWindow(self, {}, on_apply=applied, scheme_hint="新建监控步骤")
-                self.wait_window(dlg)
-                if "group" not in holder:
+            group = self._group_preview
+            if group:
+                if not (group.get("rules") or []):
+                    self._warn("监控组至少需要一条规则")
                     return None
-                ev = group_to_event(holder["group"])
+                ev = group_to_event(group)
                 ev["delay"] = delay
                 return [ev]
+            if not self.event or not (self.event.get("rules") or []):
+                self._warn("请先点击「添加第一条规则」并完成规则配置")
+                return None
             ev = dict(self.event)
             ev["delay"] = delay
             return [ev]

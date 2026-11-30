@@ -21,7 +21,7 @@ from core.log import log
 from core.monitor_rules import group_to_event, normalize_monitor_group
 from core.script import ScriptDoc, describe_event, list_scripts, new_script_path
 from .event_editor import EventEditorDialog
-from .widgets import Card, Tooltip, entry, label
+from .widgets import Card, Tooltip, bind_auto_tree_scrollbar, entry, label, native_label
 
 
 DRAFT_FILE = LOGS_DIR / "draft_autosave.json"
@@ -35,13 +35,49 @@ class RecordPageMixin:
         self._draft: list[dict] | None = None
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(2, weight=1)
+        loading = label(page, "正在加载录制回放页…", 10, theme.MUTED)
+        loading.place(relx=0.5, rely=0.96, anchor="center")
 
+        def finish():
+            try:
+                loading.destroy()
+            except Exception:
+                pass
+            self._finish_page_build("record")
+
+        def step_top():
+            try:
+                self._build_record_top_section(page)
+            except Exception:
+                from core.log import log
+                log("录制页顶部构建失败", "ERROR")
+            self.after(40, step_cards)
+
+        def step_cards():
+            try:
+                self._build_record_cards_section(page)
+            except Exception:
+                from core.log import log
+                log("录制页控制区构建失败", "ERROR")
+            self.after(40, step_events)
+
+        def step_events():
+            try:
+                self._build_record_events_section(page)
+            except Exception:
+                from core.log import log
+                log("录制页事件区构建失败", "ERROR")
+            finish()
+
+        self.after(1, step_top)
+
+    def _build_record_top_section(self, page):
         top = ctk.CTkFrame(page, fg_color=theme.CARD, corner_radius=12,
                            border_width=1, border_color=theme.LINE)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         inner = ctk.CTkFrame(top, fg_color="transparent")
         inner.pack(fill="x", padx=14, pady=10)
-        label(inner, "当前脚本", 11).pack(side="left", padx=(0, 8))
+        native_label(inner, "当前脚本", 11).pack(side="left", padx=(0, 8))
         self.script_var = tk.StringVar(value="（未选择）")
         self.script_menu = ctk.CTkOptionMenu(inner, variable=self.script_var, values=["（未选择）"],
                                              width=250, height=32, fg_color=theme.CARD2,
@@ -57,6 +93,7 @@ class RecordPageMixin:
         self.event_count_label = label(inner, "0 个事件", 10)
         self.event_count_label.pack(side="right")
 
+    def _build_record_cards_section(self, page):
         cards = ctk.CTkFrame(page, fg_color="transparent")
         cards.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         cards.grid_columnconfigure(0, weight=1, uniform="cards")
@@ -79,24 +116,24 @@ class RecordPageMixin:
                       command=self._on_traj_change).pack(anchor="w")
         row = ctk.CTkFrame(rec.body, fg_color="transparent")
         row.pack(fill="x", pady=(6, 0))
-        label(row, "轨迹采样间隔", 10).pack(side="left")
+        native_label(row, "轨迹采样间隔", 10).pack(side="left")
         self.traj_ms_var = tk.StringVar(value=str(self.cfg.get("trajectory_interval_ms", 16)))
         e = entry(row, width=62, textvariable=self.traj_ms_var)
         e.pack(side="left", padx=6)
         e.bind("<FocusOut>", lambda _e: self._on_traj_change())
         Tooltip(e, "录制鼠标轨迹的采样间隔，越小越密集")
-        label(row, "ms（越小越密集）", 9).pack(side="left")
+        native_label(row, "ms（越小越密集）", 9).pack(side="left")
 
         play = Card(cards, "回放", "脚本执行 / 监控步骤")
         play.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         head = ctk.CTkFrame(play.body, fg_color="transparent")
         head.pack(fill="x")
-        label(head, "循环次数", 10).pack(side="left")
+        native_label(head, "循环次数", 10).pack(side="left")
         self.loop_var = tk.StringVar(value=str(self.cfg.get("loop_count", 1)))
         e_loop = entry(head, width=54, textvariable=self.loop_var)
         e_loop.pack(side="left", padx=(6, 14))
         Tooltip(e_loop, "循环次数：0=无限循环")
-        label(head, "速度", 10).pack(side="left")
+        native_label(head, "速度", 10).pack(side="left")
         self.speed_var = tk.StringVar(value="1x")
         self.speed_menu = ctk.CTkOptionMenu(head, variable=self.speed_var,
                                             values=["0.5x", "1x", "1.5x", "2x", "3x", "5x", "自定义"],
@@ -105,7 +142,7 @@ class RecordPageMixin:
                                             command=self._on_speed_change)
         self.speed_menu.pack(side="left", padx=6)
         Tooltip(self.speed_menu, "回放速度倍率；自定义可输入任意倍率")
-        label(head, "0 = 无限循环", 9).pack(side="left", padx=(10, 0))
+        native_label(head, "0 = 无限循环", 9).pack(side="left", padx=(10, 0))
 
         btns = ctk.CTkFrame(play.body, fg_color="transparent")
         btns.pack(fill="x", pady=(10, 8))
@@ -125,6 +162,7 @@ class RecordPageMixin:
         self.play_log.insert("end", "等待启动…")
         self.play_log.configure(state="disabled")
 
+    def _build_record_events_section(self, page):
         ev_card = Card(page, "事件列表", "默认只读 · 点「编辑事件」后修改需保存")
         ev_card.grid(row=2, column=0, sticky="nsew")
         bar = ctk.CTkFrame(ev_card.body, fg_color="transparent")
@@ -188,9 +226,9 @@ class RecordPageMixin:
                                    stretch=(c in ("params", "note")))
         vs = ttk.Scrollbar(tables, orient="vertical", command=self.event_tree.yview,
                            style="WF.Vertical.TScrollbar")
-        self.event_tree.configure(yscrollcommand=vs.set)
         self.event_tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="right", fill="y")
+        bind_auto_tree_scrollbar(self.event_tree, vs)
         self.event_tree.tag_configure("even", background=theme.BG2)
         self.event_tree.tag_configure("odd", background="#111c30")
         self.event_tree.bind("<Double-1>", lambda _e: self._edit_event())

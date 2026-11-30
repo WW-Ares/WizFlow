@@ -10,10 +10,11 @@ import zipfile
 import json
 import threading
 import time
+import traceback
 import tkinter as tk
 import uuid
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 from PIL import Image
@@ -35,7 +36,8 @@ from .rules_window import GlobalRulesWindow, NodeRulesWindow
 from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .key_record_dialog import KeyRecordDialog
-from .widgets import AutoScrollFrame, Card, ImagePanel, Tooltip, entry, label
+from .widgets import (AutoScrollFrame, Card, ImagePanel, Tooltip,
+                      bind_auto_tree_scrollbar, entry, label)
 from .window_picker import WindowPicker
 
 
@@ -422,7 +424,71 @@ class MonitorPageMixin:
         page.grid_rowconfigure(1, weight=0)
         self._init_scheme_library()
         self.region_shot = None
+        loading = label(page, "正在加载后台监控页…", 10, theme.MUTED)
+        loading.place(relx=0.5, rely=0.96, anchor="center")
 
+        def finish():
+            try:
+                loading.destroy()
+            except Exception:
+                pass
+            self._finish_page_build("monitor")
+
+        def step_region():
+            try:
+                self._build_monitor_region_section(page)
+            except Exception:
+                log("监控页区域构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_icons)
+
+        def step_icons():
+            try:
+                self._build_monitor_icons_section(page)
+            except Exception:
+                log("监控页图标区构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_rules)
+
+        def step_rules():
+            try:
+                self._build_monitor_rules_section(page)
+            except Exception:
+                log("监控页规则区构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_rule_tools)
+
+        def step_rule_tools():
+            try:
+                self._build_monitor_rule_tools_section(page)
+            except Exception:
+                log("监控页规则工具构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_rule_filter)
+
+        def step_rule_filter():
+            try:
+                self._build_monitor_rule_filter_section(page)
+            except Exception:
+                log("监控页规则筛选构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_rule_list)
+
+        def step_rule_list():
+            try:
+                self._build_monitor_rule_list_section(page)
+            except Exception:
+                log("监控页规则列表构建失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_rule_data)
+
+        def step_rule_data():
+            try:
+                self._start_monitor_rules_render()
+            except Exception:
+                log("监控页规则列表数据加载失败: %s" % traceback.format_exc(), "ERROR")
+            self.after(60, step_finish)
+
+        def step_finish():
+            finish()
+
+        self.after(16, step_region)
+
+    def _build_monitor_region_section(self, page):
         region = Card(page, "监控场景", "抓屏源 + 场景区域")
         region.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
@@ -481,6 +547,7 @@ class MonitorPageMixin:
         self.preview_thread = None
         self.preview_latest = None
 
+    def _build_monitor_icons_section(self, page):
         icons = Card(page, "图标库", "点击查看，规则里选择模板")
         icons.grid(row=1, column=0, sticky="new", padx=(0, 6), pady=(6, 0))
         ih = icons.head
@@ -492,6 +559,7 @@ class MonitorPageMixin:
         self.icons_scroll = AutoScrollFrame(icons.body, height=282)
         self.icons_scroll.pack(fill="x")
 
+    def _build_monitor_rules_section(self, page):
         rules = Card(page, "后台监控", "常驻 = 脚本外运行；也可复制为脚本监控步骤")
         rules.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=(6, 0))
         top = ctk.CTkFrame(rules.body, fg_color="transparent")
@@ -512,6 +580,10 @@ class MonitorPageMixin:
         self.rules_status.pack(anchor="w", pady=(6, 2))
         self.multi_label = label(rules.body, "", 9, theme.PURPLE)
         self.multi_label.pack(anchor="w", pady=(0, 4))
+        self._monitor_rules_card = rules
+
+    def _build_monitor_rule_tools_section(self, page):
+        rules = self._monitor_rules_card
         tools = ctk.CTkFrame(rules.body, fg_color="transparent")
         tools.pack(fill="x", pady=(0, 4))
         ctk.CTkButton(tools, text="导入规则", width=72, height=24, fg_color=theme.CARD2,
@@ -520,6 +592,9 @@ class MonitorPageMixin:
         ctk.CTkButton(tools, text="导出规则", width=72, height=24, fg_color=theme.CARD2,
                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
                       command=self._export_rules).pack(side="left", padx=6)
+
+    def _build_monitor_rule_filter_section(self, page):
+        rules = self._monitor_rules_card
         tools2 = ctk.CTkFrame(rules.body, fg_color="transparent")
         tools2.pack(fill="x", pady=(0, 4))
         self.rule_filter_var = tk.StringVar(value="")
@@ -542,13 +617,56 @@ class MonitorPageMixin:
         ctk.CTkCheckBox(tools2, text="启用", variable=self.only_enabled_var, width=48,
                         font=(theme.FONT, theme.fs(9)), checkbox_width=16, checkbox_height=16,
                         command=self._refresh_rules_list).pack(side="left", padx=(4, 0))
-        self.rules_scroll = AutoScrollFrame(rules.body, height=300)
-        self.rules_scroll.pack(fill="both", expand=True)
-        self._rule_status_labels = {}
+
+    def _build_monitor_rule_list_section(self, page):
+        rules = self._monitor_rules_card
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("WF.Treeview", background=theme.BG2, fieldbackground=theme.BG2,
+                        foreground=theme.TEXT, rowheight=max(24, theme.fs(12)),
+                        borderwidth=0, relief="flat", font=(theme.FONT, 9),
+                        bordercolor=theme.BG2, lightcolor=theme.BG2, darkcolor=theme.BG2)
+        style.configure("WF.Treeview.Heading", background=theme.CARD2, foreground=theme.MUTED,
+                        relief="flat", font=(theme.FONT, 9, "bold"), padding=(4, 3),
+                        bordercolor=theme.CARD2, lightcolor=theme.CARD2, darkcolor=theme.CARD2)
+        style.map("WF.Treeview", background=[("selected", "#1d4ed8")],
+                  foreground=[("selected", "#ffffff")])
+        wrap = tk.Frame(rules.body, bg=theme.BG2)
+        wrap.pack(fill="both", expand=True)
+        cols = ("name", "status", "actions", "ops")
+        heads = {"name": "规则", "status": "状态", "actions": "命中动作", "ops": "操作"}
+        widths = {"name": 120, "status": 135, "actions": 115, "ops": 42}
+        self.rules_tree = ttk.Treeview(wrap, columns=cols, show="headings",
+                                       selectmode="browse", height=12, style="WF.Treeview")
+        for col in cols:
+            self.rules_tree.heading(col, text=heads[col])
+            self.rules_tree.column(col, width=widths[col], minwidth=40,
+                                   anchor="center" if col == "ops" else "w",
+                                   stretch=col in ("name", "status", "actions"))
+        vs = ttk.Scrollbar(wrap, orient="vertical", command=self.rules_tree.yview,
+                           style="WF.Vertical.TScrollbar")
+        self.rules_tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        bind_auto_tree_scrollbar(self.rules_tree, vs)
+        self.rules_tree.tag_configure("normal", foreground=theme.TEXT)
+        self.rules_tree.tag_configure("resident", foreground=theme.ACCENT)
+        self.rules_tree.tag_configure("disabled", foreground=theme.MUTED)
+        self.rules_tree.bind("<Double-1>", self._on_rules_double_click)
+        self.rules_tree.bind("<Return>", lambda _e: self._edit_selected_rule())
+        self.rules_tree.bind("<Button-3>", self._on_rules_context_menu)
+        self.rules_tree.bind("<Button-1>", self._on_rules_click)
+        self.rules_tree.bind("<space>", lambda _e: self._toggle_selected_enabled())
+        self.rules_tree.bind("<Control-r>", lambda _e: self._toggle_selected_resident())
+
+    def _start_monitor_rules_render(self):
         self._refresh_rules_list()
         self.after(1000, self._rules_status_tick)
 
     # ------------------------------------------------------------ 规则列表
+
     def _schedule_rules_refresh(self):
         try:
             if getattr(self, "_rules_job", None):
@@ -560,13 +678,8 @@ class MonitorPageMixin:
     def _rules(self) -> list[dict]:
         return list(self.multi_group.get("rules") or [])
 
-    def _refresh_rules_list(self):
-        if not hasattr(self, "rules_scroll"):
-            return
+    def _filtered_rules(self):
         from core.actions import action_summary
-        for child in list(self.rules_scroll.inner.winfo_children()):
-            child.destroy()
-        self._rule_status_labels = {}
         rules = self._rules()
         flt = ""
         try:
@@ -584,70 +697,176 @@ class MonitorPageMixin:
                 rules = [r for r in rules if r.get("enabled", True)]
         except Exception:
             pass
+        return rules, action_summary
+
+    def _rule_action_text(self, rule, action_summary):
+        acts = rule.get("actions") or []
+        miss = rule.get("miss_actions") or []
+        line = "命中：" + ("、".join(action_summary(a) for a in acts[:2]) or "无")
+        if miss:
+            line += " / 消失：" + "、".join(action_summary(a) for a in miss[:1])
+        return line
+
+    def _refresh_rules_list(self):
+        if not hasattr(self, "rules_tree"):
+            return
+        selected = self._selected_rule_id()
+        for iid in self.rules_tree.get_children():
+            self.rules_tree.delete(iid)
+        rules, action_summary = self._filtered_rules()
         if not rules:
-            ctk.CTkLabel(self.rules_scroll.inner,
-                         text="还没有监控规则\n点「新建规则」或「管理组」添加",
-                         font=(theme.FONT, theme.fs(10)), text_color=theme.MUTED,
-                         justify="left").pack(anchor="w", padx=10, pady=10)
+            self.rules_tree.insert("", "end", iid="__empty__",
+                                   values=("还没有监控规则", "在列表空白处右键新建规则", "", "⋯"),
+                                   tags=("disabled",))
             self._refresh_multi_label()
             return
         for rule in rules:
             rid = str(rule.get("id", ""))
-            row = ctk.CTkFrame(self.rules_scroll.inner, fg_color=theme.CARD, corner_radius=8)
-            row.pack(fill="x", padx=4, pady=3)
-            row.bind("<Double-1>", lambda _e, r=rid: self._edit_rule(r))
-
-            head = ctk.CTkFrame(row, fg_color="transparent")
-            head.pack(fill="x", padx=(8, 24), pady=(6, 0))
-            head.grid_columnconfigure(1, weight=1)
-            en_var = tk.BooleanVar(value=bool(rule.get("enabled", True)))
-            ctk.CTkSwitch(head, text="", width=36, variable=en_var,
-                          progress_color=theme.OK,
-                          command=lambda r=rid, v=en_var: self._set_rule_flag(r, "enabled", bool(v.get()))
-                          ).grid(row=0, column=0, padx=(0, 4))
-            label(head, "%s  ·  优先级 %s" % (rule.get("name", "规则"), rule.get("priority", 50)),
-                  10, theme.TEXT, anchor="w").grid(row=0, column=1, sticky="w")
-            ctk.CTkButton(head, text="编辑", width=40, height=24, fg_color=theme.CARD2,
-                          hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
-                          command=lambda r=rid: self._edit_rule(r)).grid(row=0, column=2, padx=1)
-
-            acts = rule.get("actions") or []
-            miss = rule.get("miss_actions") or []
-            line = "命中：" + ("、".join(action_summary(a) for a in acts[:2]) or "无")
-            if miss:
-                line += "    消失：" + "、".join(action_summary(a) for a in miss[:1])
-            body = ctk.CTkFrame(row, fg_color="transparent")
-            body.pack(fill="x", padx=(8, 24), pady=(2, 0))
-            label(body, line, 9, theme.MUTED, anchor="w", wraplength=220,
-                  justify="left").pack(side="left", fill="x", expand=True)
-
-            srow = ctk.CTkFrame(row, fg_color="transparent")
-            srow.pack(fill="x", padx=(8, 24), pady=(2, 6))
-            st = label(srow, "等待检测", 9, theme.MUTED, anchor="w")
-            st.pack(side="left", fill="x", expand=True)
-            self._rule_status_labels[rid] = st
-            ctk.CTkButton(srow, text="删除", width=40, height=22, fg_color=theme.DANGER,
-                          text_color="white", font=(theme.FONT, theme.fs(9)),
-                          command=lambda r=rid: self._delete_rule(r)).pack(side="right", padx=2)
-            insert_btn = ctk.CTkButton(srow, text="复制到脚本", width=72, height=22, fg_color=theme.CARD2,
-                                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
-                                       command=lambda r=rid: self._insert_rule(r))
-            insert_btn.pack(side="right", padx=2)
-            Tooltip(insert_btn, "复制为脚本监控步骤；首次命中并执行动作后结束")
-            resbox = ctk.CTkFrame(srow, fg_color="transparent")
-            resbox.pack(side="right", padx=(0, 4))
-            rule_on = bool(rule.get("enabled", True))
-            label(resbox, "常驻", 9, theme.MUTED if rule_on else theme.LINE).pack(
-                side="left", padx=(0, 2))
-            res_var = tk.BooleanVar(value=bool(rule.get("resident", False)))
-            res_sw = ctk.CTkSwitch(resbox, text="", variable=res_var, width=40,
-                                   progress_color=theme.ACCENT,
-                                   command=lambda r=rid, v=res_var: self._set_rule_flag(
-                                       r, "resident", bool(v.get())))
-            if not rule_on:
-                res_sw.configure(state="disabled")
-            res_sw.pack(side="left")
+            enabled = bool(rule.get("enabled", True))
+            resident = bool(rule.get("resident", False))
+            tag = "disabled" if not enabled else ("resident" if resident else "normal")
+            self.rules_tree.insert(
+                "", "end", iid=rid,
+                values=("%s %s · P%s" % ("●" if enabled else "○",
+                                         rule.get("name", "规则"), rule.get("priority", 50)),
+                        "— 已停用" if not enabled else ("○ 未常驻" if not resident else "等待检测"),
+                        self._rule_action_text(rule, action_summary),
+                        "⋯"),
+                tags=(tag,))
+        if selected and self.rules_tree.exists(selected):
+            self.rules_tree.selection_set(selected)
+            self.rules_tree.focus(selected)
+        elif self.rules_tree.get_children():
+            first = self.rules_tree.get_children()[0]
+            if first != "__empty__":
+                self.rules_tree.selection_set(first)
+                self.rules_tree.focus(first)
         self._refresh_multi_label()
+
+    def _selected_rule_id(self):
+        try:
+            sel = self.rules_tree.selection()
+            return str(sel[0]) if sel else ""
+        except Exception:
+            return ""
+
+    def _rule_for_id(self, rid):
+        return next((r for r in self._rules() if str(r.get("id")) == str(rid)), None)
+
+    def _on_rules_click(self, event):
+        try:
+            rid = self.rules_tree.identify_row(event.y)
+            col = self.rules_tree.identify_column(event.x)
+            if rid and col == "#4":
+                self.rules_tree.selection_set(rid)
+                self.rules_tree.focus(rid)
+                self._show_rule_menu(event.x_root, event.y_root, rid)
+                return "break"
+        except Exception:
+            pass
+        return None
+
+    def _on_rules_double_click(self, event):
+        try:
+            if self.rules_tree.identify_column(event.x) == "#4":
+                return "break"
+            rid = self.rules_tree.identify_row(event.y)
+            if rid and rid != "__empty__":
+                self.rules_tree.selection_set(rid)
+                self.rules_tree.focus(rid)
+                self._edit_rule(rid)
+                return "break"
+        except Exception:
+            pass
+        return None
+
+    def _on_rules_context_menu(self, event):
+        try:
+            rid = self.rules_tree.identify_row(event.y)
+            if rid and rid != "__empty__":
+                self.rules_tree.selection_set(rid)
+                self.rules_tree.focus(rid)
+                self._show_rule_menu(event.x_root, event.y_root, rid)
+            else:
+                self._show_rule_menu(event.x_root, event.y_root, "")
+            return "break"
+        except Exception:
+            return None
+
+    def _show_rule_menu(self, x_root, y_root, rid):
+        old = getattr(self, "_rule_context_menu", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:
+                pass
+        menu = tk.Menu(self, tearoff=0, bg=theme.CARD2, fg=theme.TEXT,
+                       activebackground=theme.ACCENT, activeforeground="#04121f",
+                       relief="flat", bd=0)
+        self._rule_context_menu = menu
+        rule = self._rule_for_id(rid) if rid else None
+        if rule is None:
+            menu.add_command(label="新建规则", command=self._new_rule)
+            menu.add_command(label="高级编辑", command=self._open_rules_window)
+            menu.add_command(label="测试全部", command=self._test_all_rules)
+            menu.add_command(label="复制整组", command=self._insert_multi_group)
+            menu.add_separator()
+            menu.add_command(label="导入规则", command=self._import_rules)
+            menu.add_command(label="导出规则", command=self._export_rules)
+            menu.add_separator()
+            menu.add_command(label="全部设为常驻",
+                             command=lambda: self._set_all_resident(True))
+            menu.add_command(label="全部取消常驻",
+                             command=lambda: self._set_all_resident(False))
+        else:
+            enabled = bool(rule.get("enabled", True))
+            resident = bool(rule.get("resident", False))
+            menu.add_separator()
+            menu.add_command(label="编辑规则", command=lambda r=rid: self._edit_rule(r))
+            menu.add_command(label="停用规则" if enabled else "启用规则",
+                             command=lambda r=rid, on=enabled: self._set_rule_flag(r, "enabled", not on))
+            menu.add_command(
+                label="取消常驻" if resident else "设为常驻",
+                state="normal" if enabled else "disabled",
+                command=lambda r=rid, on=resident: self._set_rule_flag(r, "resident", not on))
+            menu.add_separator()
+            menu.add_command(label="复制到脚本", command=lambda r=rid: self._insert_rule(r))
+            menu.add_command(label="删除规则", foreground=theme.DANGER,
+                             command=lambda r=rid: self._delete_rule(r))
+        try:
+            menu.tk_popup(int(x_root), int(y_root))
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _edit_selected_rule(self):
+        rid = self._selected_rule_id()
+        if rid and rid != "__empty__":
+            self._edit_rule(rid)
+
+    def _insert_selected_rule(self):
+        rid = self._selected_rule_id()
+        if rid and rid != "__empty__":
+            self._insert_rule(rid)
+
+    def _toggle_selected_enabled(self):
+        rid = self._selected_rule_id()
+        rule = next((r for r in self._rules() if str(r.get("id")) == rid), None)
+        if rule:
+            self._set_rule_flag(rid, "enabled", not bool(rule.get("enabled", True)))
+
+    def _toggle_selected_resident(self):
+        rid = self._selected_rule_id()
+        rule = next((r for r in self._rules() if str(r.get("id")) == rid), None)
+        if rule:
+            self._set_rule_flag(rid, "resident", not bool(rule.get("resident", False)))
+
+    def _delete_selected_rule(self):
+        rid = self._selected_rule_id()
+        if rid and rid != "__empty__":
+            self._delete_rule(rid)
 
     def _refresh_multi_label(self):
         try:
@@ -655,7 +874,7 @@ class MonitorPageMixin:
             resident = sum(1 for r in rules if r.get("resident"))
             links = len(self.multi_group.get("links") or [])
             self.multi_label.configure(
-                text="规则 %d 条 · 常驻 %d 条 · 关联组 %d 个（点「高级编辑」）"
+                text="规则 %d · 常驻 %d · 关联组 %d · 双击编辑 / ⋯ 操作"
                      % (len(rules), resident, links))
         except Exception:
             pass
@@ -863,28 +1082,58 @@ class MonitorPageMixin:
         if len(region) != 4 or region[2] <= 0 or region[3] <= 0:
             self._toast("请先框选监控场景区域", "warn")
             return
+        source = None
         try:
-            frame = grab(region)
             source = make_source(self.multi_group)
             origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
-            try:
-                frame = source.grab(region)
-            finally:
-                source.close()
+            frame = source.grab(region)
             from core.monitor_rules import match_rule
-            lines = []
+            results = []
             for rule in self._rules():
-                if not (rule.get("templates") or rule.get("template")):
+                name = str(rule.get("name", "规则"))
+                templates = rule.get("templates") or rule.get("template")
+                if not templates:
+                    results.append({"name": name, "status": "跳过", "score": None,
+                                    "threshold": float(rule.get("threshold", 0.85)),
+                                    "detail": "未配置图标"})
                     continue
+                threshold = float(rule.get("threshold", 0.85))
                 res = match_rule(self.matcher, frame, region,
-                                         resolve_rule_templates(rule, (ROOT,)), origin)
-                lines.append("%s %.2f" % (rule.get("name", "规则"), res.score))
-            if not lines:
-                self._toast("没有可测试的规则（需要图标模板）", "warn")
-            else:
-                self._toast("测试：" + "  ".join(lines[:4]), "ok")
+                                 resolve_rule_templates(rule, (ROOT,)), origin)
+                matched = res.score >= threshold
+                results.append({"name": name,
+                                "status": "命中" if matched else "未命中",
+                                "score": float(res.score), "threshold": threshold,
+                                "detail": ""})
+            if not results:
+                self._toast("没有可测试的规则", "warn")
+                return
+            hit = sum(1 for r in results if r["status"] == "命中")
+            miss = sum(1 for r in results if r["status"] == "未命中")
+            skipped = sum(1 for r in results if r["status"] == "跳过")
+            summary = "命中 %d 条，未命中 %d 条" % (hit, miss)
+            if skipped:
+                summary += "，跳过 %d 条" % skipped
+            self._toast("测试完成：" + summary, "ok" if not miss else "warn")
+            detail_lines = []
+            for item in results:
+                if item["status"] == "跳过":
+                    detail_lines.append("%s  %s（%s）" %
+                                        (item["status"], item["name"], item["detail"]))
+                else:
+                    detail_lines.append("%s  %s  匹配度 %.3f  阈值 %.3f" %
+                                        (item["status"], item["name"],
+                                         item["score"], item["threshold"]))
+            messagebox.showinfo("测试全部结果\n\n" + summary,
+                                "\n".join(detail_lines), parent=self)
         except Exception as exc:
             self._toast("测试失败：%s" % exc, "error")
+        finally:
+            if source is not None:
+                try:
+                    source.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def _fmt_duration(seconds) -> str:
@@ -915,29 +1164,34 @@ class MonitorPageMixin:
                                   float(getattr(engine, "grab_ms", 0.0)))), theme.ACCENT
             self.rules_status.configure(text=text, text_color=color)
             by_id = {str(r.get("id")): r for r in rules}
-            for rid, lab in list(getattr(self, "_rule_status_labels", {}).items()):
-                rule = by_id.get(rid)
-                if rule is None or not rule.get("enabled", True):
-                    lab.configure(text="已停用", text_color=theme.MUTED)
-                    continue
-                if not rule.get("resident"):
-                    lab.configure(text="未常驻", text_color=theme.MUTED)
-                    continue
-                st = statuses.get(rid)
-                if not st:
-                    lab.configure(text="未常驻", text_color=theme.MUTED)
-                elif st.get("error"):
-                    lab.configure(text="异常：%s" % str(st["error"])[:28], text_color=theme.WARN)
-                elif st.get("present"):
-                    lab.configure(text="命中 %.2f · %s" % (
-                        float(st.get("score", 0)),
-                        self._fmt_duration(st.get("present_s", 0))),
-                        text_color=theme.OK)
-                else:
-                    lab.configure(text="监控中 %.2f · %s" % (
-                        float(st.get("score", 0)),
-                        self._fmt_duration(st.get("absent_s", 0))),
-                        text_color=theme.MUTED)
+            tree = getattr(self, "rules_tree", None)
+            if tree is not None:
+                for rid in tree.get_children():
+                    if rid == "__empty__" or not tree.exists(rid):
+                        continue
+                    rule = by_id.get(str(rid))
+                    if rule is None or not rule.get("enabled", True):
+                        text = "— 已停用"
+                        tag = "disabled"
+                    elif not rule.get("resident"):
+                        text = "○ 未常驻"
+                        tag = "normal"
+                    else:
+                        st = statuses.get(str(rid))
+                        if not st:
+                            text, tag = "○ 未常驻", "normal"
+                        elif st.get("error"):
+                            text, tag = "异常：%s" % str(st["error"])[:28], "disabled"
+                        elif st.get("present"):
+                            text, tag = ("● 命中 %.2f · %s" % (
+                                float(st.get("score", 0)),
+                                self._fmt_duration(st.get("present_s", 0))), "resident")
+                        else:
+                            text, tag = ("● 监控中 %.2f · %s" % (
+                                float(st.get("score", 0)),
+                                self._fmt_duration(st.get("absent_s", 0))), "resident")
+                    tree.set(rid, "status", text)
+                    tree.item(rid, tags=(tag,))
         except Exception:
             pass
         self.after(1000, self._rules_status_tick)
@@ -1192,6 +1446,9 @@ class MonitorPageMixin:
             self._toast("请先框选监控场景区域", "warn")
             return
         self._sync_profile()
+        self._preview_render_size = (
+            max(1, self.preview_panel.winfo_width()),
+            max(1, self.preview_panel.winfo_height()))
         self.preview_stop = threading.Event()
         self.preview_thread = threading.Thread(target=self._scene_preview_loop,
                                                args=(self.preview_stop,), daemon=True)
@@ -1205,6 +1462,7 @@ class MonitorPageMixin:
         try:
             source = make_source(self.multi_group)
             origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
+            last_emit = 0.0
             while not stop.is_set():
                 try:
                     frame = source.grab(region)
@@ -1228,7 +1486,17 @@ class MonitorPageMixin:
                                         0.5, (0, 220, 255), 1, cv2.LINE_AA)
                     except Exception:
                         continue
-                self.preview_latest = vis
+                now = time.monotonic()
+                if now - last_emit >= 0.18:
+                    pil = to_ctk_image(vis)
+                    pw, ph = getattr(self, "_preview_render_size", self.preview_panel.size)
+                    iw, ih = pil.size
+                    scale = min(pw / max(1, iw), ph / max(1, ih), 1.0)
+                    if scale < 1.0:
+                        pil = pil.resize((max(1, int(iw * scale)),
+                                          max(1, int(ih * scale))), Image.BILINEAR)
+                    self.preview_latest = pil
+                    last_emit = now
                 stop.wait(max(0.05, int(self.multi_group.get("poll_ms", 150)) / 1000.0))
         except Exception as exc:
             log("实时预览失败: %s" % exc, "WARN")
@@ -1242,7 +1510,7 @@ class MonitorPageMixin:
     def _scene_preview_tick(self):
         if self.preview_latest is not None:
             try:
-                self.preview_panel.show_pil(to_ctk_image(self.preview_latest))
+                self.preview_panel.show_pil_prepared(self.preview_latest)
             except Exception:
                 pass
             self.preview_latest = None
@@ -1307,6 +1575,16 @@ class MonitorPageMixin:
             return str(path)
 
     def _refresh_icons(self):
+        if not hasattr(self, "icons_scroll"):
+            self._icons_refresh_pending = True
+            return
+        self._icons_refresh_pending = False
+        try:
+            if getattr(self, "_icon_load_job", None):
+                self.after_cancel(self._icon_load_job)
+        except Exception:
+            pass
+        self._icon_load_job = None
         for child in list(self.icons_scroll.inner.winfo_children()):
             child.destroy()
         self._icon_imgs.clear()
@@ -1314,30 +1592,43 @@ class MonitorPageMixin:
         for ext in ("*.png", "*.jpg", "*.jpeg", "*.bmp"):
             files.extend(ICONS_DIR.glob(ext))
         files = sorted(set(files), key=lambda p: p.stat().st_mtime, reverse=True)
+        self._icon_files = files
+        self._icon_render_pos = 0
+        self._icon_render_gen = getattr(self, "_icon_render_gen", 0) + 1
+        self._icon_old_cache = getattr(self, "_icon_cache", {}) or {}
+        self._icon_cache_new = {}
         if not files:
             ctk.CTkLabel(self.icons_scroll.inner,
                          text="还没有图标\n在左侧框选区域后点「添加」",
                          font=(theme.FONT, theme.fs(10)), text_color=theme.MUTED,
                          justify="left").grid(row=0, column=0, columnspan=3,
                                               sticky="w", padx=8, pady=8)
+            self._icon_cache = {}
             return
-        cache = getattr(self, "_icon_cache", None)
-        if cache is None:
-            cache = self._icon_cache = {}
-        new_cache = {}
-        for i, path in enumerate(files):
+        self._load_icon_batch(self._icon_render_gen)
+
+    def _load_icon_batch(self, generation):
+        if generation != getattr(self, "_icon_render_gen", -1):
+            return
+        self._icon_load_job = None
+        if not hasattr(self, "icons_scroll"):
+            return
+        files = getattr(self, "_icon_files", [])
+        start = getattr(self, "_icon_render_pos", 0)
+        end = min(start + 12, len(files))
+        for i in range(start, end):
+            path = files[i]
             try:
                 st = path.stat()
                 key = (str(path), round(float(st.st_mtime), 3), int(st.st_size))
-                cimg = cache.get(key)
+                cimg = self._icon_old_cache.get(key)
                 if cimg is None:
                     img = Image.open(path).convert("RGB")
                     img.thumbnail((56, 56), Image.LANCZOS)
-                    # 统一缩略图区域为 64x64，保证每张卡片高度一致
                     box = Image.new("RGB", (64, 64), theme.CARD2)
                     box.paste(img, ((64 - img.width) // 2, (64 - img.height) // 2))
                     cimg = ctk.CTkImage(light_image=box, dark_image=box, size=(64, 64))
-                new_cache[key] = cimg
+                self._icon_cache_new[key] = cimg
                 self._icon_imgs.append(cimg)
             except Exception:
                 cimg = None
@@ -1356,10 +1647,15 @@ class MonitorPageMixin:
                           text_color="white", font=(theme.FONT, theme.fs(8)),
                           command=lambda p=path: self._delete_icon_file(p)).pack(
                 fill="x", padx=4, pady=(3, 0))
-        self._icon_cache = new_cache
+        self._icon_render_pos = end
         for c in range(5):
             self.icons_scroll.inner.grid_columnconfigure(c, weight=1)
-
+        if end < len(files):
+            self._icon_load_job = self.after(
+                120, lambda g=generation: self._load_icon_batch(g))
+        else:
+            self._icon_cache = self._icon_cache_new
+            self._icon_old_cache = {}
 
     def _select_icon(self, path: Path):
         self._selected_icon = str(path)
@@ -1608,7 +1904,7 @@ class MonitorPageMixin:
             self._last_live_preview = now
             try:
                 frame = annotate(pr.frame, self.live_monitor.profile, pr)
-                self.preview_panel.show_pil(to_ctk_image(frame))
+                self.preview_panel.show_pil(to_ctk_image(frame), resample=Image.BILINEAR)
                 crop = crop_match(pr, self.live_monitor.profile)
                 if crop is not None:
                     self.match_panel.show_pil(to_ctk_image(crop))

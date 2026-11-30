@@ -916,6 +916,30 @@ def test_mouse_click_delay_roundtrip():
     return "mouse click/up delay save + playback ok"
 
 
+def test_group_node_preview_is_applied():
+    from types import SimpleNamespace
+    from app.event_editor import EventEditorDialog, KIND_GROUP
+
+    warnings = []
+    group = {
+        "name": "测试监控组",
+        "region": [0, 0, 100, 100],
+        "poll_ms": 150,
+        "rules": [{"id": "r1", "name": "规则1", "template": "icons/test.png"}],
+    }
+    fake = SimpleNamespace(
+        event=None,
+        _group_preview=group,
+        _warn=lambda text: warnings.append(text),
+    )
+    evs = EventEditorDialog._build_events(fake, KIND_GROUP, 12.5)
+    assert not warnings, warnings
+    assert evs and evs[0]["type"] == "monitor_group", evs
+    assert evs[0]["delay"] == 12.5, evs
+    assert len(evs[0]["rules"]) == 1, evs
+    return "group node preview creates one monitor step"
+
+
 def test_single_rule_insert_uses_once():
     from app.page_monitor import MonitorPageMixin
 
@@ -1151,7 +1175,7 @@ def main():
              test_background_rule_modes, test_input_actions,
              test_window_geometry, test_hotkey_conflicts,
              test_standalone_modifier_roundtrip, test_mouse_click_delay_roundtrip,
-             test_single_rule_insert_uses_once,
+             test_single_rule_insert_uses_once, test_group_node_preview_is_applied,
              test_hud_notice_click_collapse, test_vdd_residual_cleanup,
              test_single_instance_activation_event, test_player_trace_callback,
              test_execution_policy_defaults, test_hud_trace_format,

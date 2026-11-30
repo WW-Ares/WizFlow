@@ -105,6 +105,12 @@ class RegionPicker(tk.Toplevel):
             self.hud.lift()
         except Exception:
             pass
+        # 编辑器打开遮罩前会释放模态 grab；这里主动取得输入，
+        # 避免全屏框选层可见却无法响应鼠标。
+        try:
+            self.grab_set()
+        except Exception:
+            pass
         self.focus_force()
         self.draw()
 

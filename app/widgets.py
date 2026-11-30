@@ -220,6 +220,43 @@ class KeyCaptureEntry(ctk.CTkEntry):
         return "break"
 
 
+def bind_auto_tree_scrollbar(tree, scrollbar):
+    """Treeview 内容未超出时隐藏滚动条，超出后自动显示。"""
+    state = {"visible": True, "job": None}
+
+    def sync():
+        state["job"] = None
+        try:
+            first, last = tree.yview()
+            need = (last - first) < 0.999
+            if need and not state["visible"]:
+                scrollbar.pack(side="right", fill="y")
+                state["visible"] = True
+            elif not need and state["visible"]:
+                scrollbar.pack_forget()
+                state["visible"] = False
+        except Exception:
+            pass
+
+    def on_yview(first, last):
+        try:
+            scrollbar.set(first, last)
+        except Exception:
+            pass
+        if state["job"] is None:
+            try:
+                state["job"] = tree.after_idle(sync)
+            except Exception:
+                pass
+
+    tree.configure(yscrollcommand=on_yview)
+    scrollbar.configure(command=tree.yview)
+    try:
+        state["job"] = tree.after_idle(sync)
+    except Exception:
+        pass
+
+
 class ImagePanel(ctk.CTkLabel):
     """固定尺寸预览图，没图时显示占位文字。"""
 
@@ -230,7 +267,7 @@ class ImagePanel(ctk.CTkLabel):
         self.size = size
         self._img = None
 
-    def show_pil(self, pil):
+    def show_pil(self, pil, resample=None):
         if pil is None:
             self.clear()
             return
@@ -242,13 +279,40 @@ class ImagePanel(ctk.CTkLabel):
             pw, ph = self.size
         scale = min(pw / max(1, iw), ph / max(1, ih), 1.0)
         if scale < 1.0:
-            pil = pil.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.LANCZOS)
-        self._img = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
-        self.configure(image=self._img, text="")
+            pil = pil.resize(
+                (max(1, int(iw * scale)), max(1, int(ih * scale))),
+                resample or Image.LANCZOS)
+        self.show_pil_prepared(pil)
+
+    def show_pil_prepared(self, pil):
+        """显示后台已缩放好的 PIL 图，UI 线程只负责切换图片引用。"""
+        if pil is None:
+            self.clear()
+            return
+        cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
+        # CTkLabel 先处理文字、后处理图片；先换图并持有引用，再清空文字。
+        self.configure(image=cimg)
+        self._img = cimg
+        self.configure(text="")
 
     def clear(self, text="暂无预览"):
+        try:
+            self._label.configure(image="")
+        except Exception:
+            pass
+        try:
+            self.configure(image=None)
+        except Exception:
+            pass
         self._img = None
-        self.configure(image=None, text=text)
+        self.configure(text=text)
+
+
+def native_label(master, text: str, size=10, color=theme.MUTED,
+                 bg=theme.CARD, **kwargs):
+    """静态说明文字使用原生 Label，减少 CustomTkinter Canvas 重绘。"""
+    kwargs.setdefault("font", (theme.FONT, theme.fs(size)))
+    return tk.Label(master, text=text, fg=color, bg=bg, **kwargs)
 
 
 def label(master, text: str, size=11, color=theme.MUTED, **kwargs):
@@ -264,7 +328,7 @@ def entry(master, width=90, **kwargs):
     return ctk.CTkEntry(master, width=width, **kwargs)
 
 class ScrollPage(ctk.CTkFrame):
-    """页面滚动容器：只有内容超出时才显示横/竖滚动条。"""
+    """页面滚动容器：内容超出时才显示横 / 竖滚动条。"""
 
     MIN_WIDTH = 1000
 
@@ -282,88 +346,96 @@ class ScrollPage(ctk.CTkFrame):
         self.hbar.grid(row=1, column=0, sticky="ew")
         self.vbar.grid_remove()
         self.hbar.grid_remove()
-        self.canvas.configure(yscrollcommand=self._yset,
-                              xscrollcommand=self._xset)
+        self.canvas.configure(yscrollcommand=self.vbar.set,
+                              xscrollcommand=self.hbar.set)
         self.inner = ctk.CTkFrame(self.canvas, fg_color="transparent")
         self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self._job = None
-        self._bars_job = None
         self._syncing = False
-        self._last_sig = None
+        self._bar_state = (False, False)
         self.canvas.bind("<Configure>", self._schedule)
         self.inner.bind("<Configure>", self._schedule)
         self.canvas.bind_all("<MouseWheel>", self._wheel, add="+")
-        self.after(80, self._sync)
+        self.after_idle(self._sync)
 
     def _schedule(self, _e=None):
         if self._job is not None:
             return
-        self._job = self.after(50, self._sync)
+        self._job = self.after_idle(self._sync)
 
     def _sync(self):
         self._job = None
         if self._syncing:
             return
         self._syncing = True
+        state_changed = False
         try:
             cw = max(1, self.canvas.winfo_width())
+            ch = max(1, self.canvas.winfo_height())
             width = max(self.MIN_WIDTH, cw)
+            content_h = max(ch, self.inner.winfo_reqheight())
             try:
-                cur = int(self.inner.cget("width"))
+                cur_w = int(float(self.canvas.itemcget(self.win, "width") or 0))
+                cur_h = int(float(self.canvas.itemcget(self.win, "height") or 0))
             except Exception:
-                cur = 0
-            if cur != width:
-                self.inner.configure(width=width)
-            self.update_idletasks()
-            height = max(1, self.inner.winfo_reqheight())
-            try:
-                cur_w = int(self.canvas.itemcget(self.win, "width") or 0)
-                if cur_w != width:
-                    self.canvas.itemconfigure(self.win, width=width)
-            except Exception:
-                pass
-            self.canvas.configure(scrollregion=(0, 0, width, height))
-            self._apply_bars()
+                cur_w = cur_h = 0
+            if cur_w != width:
+                self.canvas.itemconfigure(self.win, width=width)
+            if cur_h != content_h:
+                self.canvas.itemconfigure(self.win, height=content_h)
+            self.canvas.configure(scrollregion=(0, 0, width, content_h))
+            need_v = content_h > ch + 1
+            need_h = width > cw + 1
+            if (need_v, need_h) != self._bar_state:
+                self._bar_state = (need_v, need_h)
+                if need_v:
+                    self.vbar.grid()
+                else:
+                    self.vbar.grid_remove()
+                if need_h:
+                    self.hbar.grid()
+                else:
+                    self.hbar.grid_remove()
+                state_changed = True
         except Exception:
             pass
         finally:
             self._syncing = False
+            if state_changed:
+                self.after_idle(self._sync)
 
     def fill_height(self):
-        """把页面内容高度补到视口高度，让卡片铺满。"""
-        try:
-            ch = max(1, self.canvas.winfo_height())
-            h = ch
-            self.canvas.itemconfigure(self.win, width=self.canvas.winfo_width(), height=h)
-            self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), h))
-        except Exception:
-            pass
+        """兼容旧调用：布局由 _sync 统一处理。"""
+        self._sync()
 
     def _xset(self, first, last):
         self.hbar.set(first, last)
-        self._schedule_bars()
 
     def _yset(self, first, last):
         self.vbar.set(first, last)
-        self._schedule_bars()
 
-    def _schedule_bars(self):
-        if self._bars_job is not None:
-            return
-        self._bars_job = self.after_idle(self._apply_bars)
-
-    def _apply_bars(self):
-        self._bars_job = None
+    def _owns_pointer(self):
         try:
-            self.hbar.grid_remove()
-            self.vbar.grid_remove()
-            self.canvas.xview_moveto(0)
-            self.canvas.yview_moveto(0)
+            x, y = self.winfo_pointerxy()
+            target = self.winfo_containing(x, y)
+            while target is not None:
+                if target is self:
+                    return True
+                target = getattr(target, "master", None)
         except Exception:
             pass
+        return False
 
     def _wheel(self, e):
-        return
+        if not self._owns_pointer():
+            return
+        try:
+            if self.inner.winfo_reqheight() <= self.canvas.winfo_height() + 1:
+                return
+            step = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
+            self.canvas.yview_scroll(step, "units")
+        except Exception:
+            pass
 
 class AutoScrollFrame(ctk.CTkFrame):
     """竖向滚动容器：内容超出才显示滚动条，隐藏时不占宽度。"""
@@ -468,18 +540,25 @@ class AutoScrollFrame(ctk.CTkFrame):
         self._wheel(e)
         return "break"
 
+    def _owns_pointer(self):
+        try:
+            x, y = self.winfo_pointerxy()
+            target = self.winfo_containing(x, y)
+            while target is not None:
+                if target is self:
+                    return True
+                target = getattr(target, "master", None)
+        except Exception:
+            pass
+        return False
+
     def _wheel(self, e):
         try:
-            if not self.winfo_ismapped():
+            if not self.winfo_ismapped() or not self._owns_pointer():
                 return
             # 内容未超出可视区时禁止滚动，避免整块内容被滚出视野
             if self.inner.winfo_reqheight() <= self.canvas.winfo_height() + 1:
                 self.canvas.yview_moveto(0)
-                return
-            x, y = self.winfo_pointerxy()
-            cx, cy = self.canvas.winfo_rootx(), self.canvas.winfo_rooty()
-            if not (cx <= x <= cx + self.canvas.winfo_width()
-                    and cy <= y <= cy + self.canvas.winfo_height()):
                 return
             step = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
             self.canvas.yview_scroll(step, "units")

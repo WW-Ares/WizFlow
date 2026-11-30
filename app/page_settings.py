@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+import traceback
 import tkinter as tk
 
 import customtkinter as ctk
@@ -10,7 +11,7 @@ import customtkinter as ctk
 from config import CONFIG_FILE, ICONS_DIR, LOGS_DIR, ROOT
 from core.hotkeys import hotkey_conflicts, normalize_hotkey
 from . import theme
-from .widgets import Card, KeyCaptureEntry, Tooltip, label
+from .widgets import Card, KeyCaptureEntry, Tooltip, label, native_label
 
 
 class SettingsPageMixin:
@@ -18,12 +19,84 @@ class SettingsPageMixin:
         outer, page = self._new_page()
         self.pages["settings"] = outer
         page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(2, weight=1)
+        loading = label(page, "正在加载设置页…", 10, theme.MUTED)
+        loading.place(relx=0.5, rely=0.96, anchor="center")
 
+        def finish():
+            try:
+                loading.destroy()
+            except Exception:
+                pass
+            self._finish_page_build("settings")
+
+        def step_top():
+            try:
+                self._build_settings_top_section(page)
+            except Exception:
+                self._log_settings_build_error("顶部框架", traceback.format_exc())
+            self.after(80, step_hotkey)
+
+        def step_hotkey():
+            try:
+                self._build_settings_hotkey_section(page)
+            except Exception:
+                self._log_settings_build_error("热键", traceback.format_exc())
+            self.after(80, step_paths)
+
+        def step_paths():
+            try:
+                self._build_settings_paths_section(page)
+            except Exception:
+                self._log_settings_build_error("路径", traceback.format_exc())
+            self.after(80, step_keep)
+
+        def step_keep():
+            try:
+                self._build_settings_keep_section(page)
+            except Exception:
+                self._log_settings_build_error("保活框架", traceback.format_exc())
+            self.after(80, step_parsec)
+
+        def step_parsec():
+            try:
+                self._build_settings_parsec_section(page)
+            except Exception:
+                self._log_settings_build_error("虚拟屏", traceback.format_exc())
+            self.after(80, step_vd)
+
+        def step_vd():
+            try:
+                self._build_settings_vd_section(page)
+            except Exception:
+                self._log_settings_build_error("会话保活", traceback.format_exc())
+            self.after(80, step_about)
+
+        def step_about():
+            try:
+                self._build_settings_about_section(page)
+            except Exception:
+                self._log_settings_build_error("关于", traceback.format_exc())
+            finish()
+
+        self.after(1, step_top)
+
+    def _log_settings_build_error(self, section, detail):
+        try:
+            from core.log import log
+            log("设置页%s构建失败: %s" % (section, detail), "ERROR")
+        except Exception:
+            pass
+
+    def _build_settings_top_section(self, page):
         toprow = ctk.CTkFrame(page, fg_color="transparent")
         toprow.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         toprow.grid_columnconfigure(0, weight=1, uniform="top")
         toprow.grid_columnconfigure(1, weight=1, uniform="top")
+        self._settings_toprow = toprow
 
+    def _build_settings_hotkey_section(self, page):
+        toprow = self._settings_toprow
         hk = Card(toprow, "全局热键", "应用内快捷键")
         hk.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self.hk_vars = {}
@@ -53,13 +126,15 @@ class SettingsPageMixin:
         sw_pause.pack(anchor="w", pady=(4, 0))
         Tooltip(sw_pause, "开启后脚本回放期间暂停后台常驻规则，避免双触发")
 
+    def _build_settings_paths_section(self, page):
+        toprow = self._settings_toprow
         paths = Card(toprow, "路径与工具", "常用位置一键打开")
         paths.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        label(paths.body, ROOT, 9, theme.MUTED, anchor="w", justify="left",
+        native_label(paths.body, ROOT, 9, theme.MUTED, anchor="w", justify="left",
               wraplength=420).pack(anchor="w")
-        label(paths.body, "脚本：scripts/    图标：icons/", 9, theme.MUTED,
+        native_label(paths.body, "脚本：scripts/    图标：icons/", 9, theme.MUTED,
               anchor="w").pack(anchor="w", pady=(4, 0))
-        label(paths.body, "日志：logs/    配置：config.json", 9, theme.MUTED,
+        native_label(paths.body, "日志：logs/    配置：config.json", 9, theme.MUTED,
               anchor="w").pack(anchor="w", pady=(2, 0))
         btns = ctk.CTkFrame(paths.body, fg_color="transparent")
         btns.pack(fill="x", pady=(10, 0))
@@ -79,11 +154,15 @@ class SettingsPageMixin:
             btn.grid(row=row, column=col, columnspan=span, sticky="ew",
                      padx=3, pady=3)
 
+    def _build_settings_keep_section(self, page):
         keep = ctk.CTkFrame(page, fg_color="transparent")
         keep.grid(row=1, column=0, sticky="ew", pady=4)
         keep.grid_columnconfigure(0, weight=1, uniform="keep")
         keep.grid_columnconfigure(1, weight=1, uniform="keep")
+        self._settings_keep = keep
 
+    def _build_settings_parsec_section(self, page):
+        keep = self._settings_keep
         vp = Card(keep, "虚拟屏保活", "Parsec VDD · 真正多一块虚拟显示器")
         vp.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self.parsec_var = tk.BooleanVar(value=bool(self.cfg.get("vdisplay_parsec", False)))
@@ -101,10 +180,12 @@ class SettingsPageMixin:
         self._btn(row, "清理残留", self._cleanup_parsec_residual, width=84).pack(side="left")
         self._btn(row, "刷新状态", self._refresh_parsec_status, width=84).pack(side="left", padx=6)
         self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left")
-        label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
+        native_label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
             anchor="w", pady=(8, 0))
-        label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
+        native_label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
 
+    def _build_settings_vd_section(self, page):
+        keep = self._settings_keep
         vd = Card(keep, "会话保活", "内置兜底 · 无需驱动")
         vd.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self.vd_var = tk.BooleanVar(value=bool(self.cfg.get("vdisplay", False)))
@@ -118,24 +199,25 @@ class SettingsPageMixin:
         row.pack(fill="x", pady=(4, 0))
         self._btn(row, "刷新状态", self._refresh_vd_status, width=84).pack(side="left")
         self._btn(row, "立即关闭", self._force_vd_off, width=84).pack(side="left", padx=6)
-        label(vd.body, "纯 Windows API：SetThreadExecutionState + 空闲输入微动。", 9).pack(
+        native_label(vd.body, "纯 Windows API：SetThreadExecutionState + 空闲输入微动。", 9).pack(
             anchor="w", pady=(8, 0))
-        label(vd.body, "组策略强制锁屏时无法绕过。", 9).pack(anchor="w")
+        native_label(vd.body, "组策略强制锁屏时无法绕过。", 9).pack(anchor="w")
 
+    def _build_settings_about_section(self, page):
         about = Card(page, "关于 WizFlow", "项目介绍")
-        about.grid(row=2, column=0, sticky="ew", pady=(2, 0))
+        about.grid(row=2, column=0, sticky="nsew", pady=(2, 0))
         body = ctk.CTkFrame(about.body, fg_color="transparent")
-        body.pack(fill="x")
+        body.pack(fill="both", expand=True)
         texts = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=8)
         texts.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=4)
-        label(texts, "WizFlow 是面向 Windows 的工作流自动化工具：键鼠录制回放、图片识别、区域监控、脚本编排与虚拟屏保活。",
-              9, theme.MUTED, anchor="w", justify="left", wraplength=740).pack(
+        native_label(texts, "WizFlow 是面向 Windows 的工作流自动化工具：键鼠录制回放、图片识别、区域监控、脚本编排与虚拟屏保活。",
+              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
             anchor="w", padx=10, pady=(6, 0))
-        label(texts, "适合办公重复录入、表单登记、批量修改与界面巡检，也可用于游戏自动化；建议以管理员身份运行。",
-              9, theme.MUTED, anchor="w", justify="left", wraplength=740).pack(
+        native_label(texts, "适合办公重复录入、表单登记、批量修改与界面巡检，也可用于游戏自动化；建议以管理员身份运行。",
+              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
             anchor="w", padx=10, pady=(2, 0))
-        label(texts, "项目地址：https://github.com/WW-Ares/WizFlow    开源协议：GPL-2.0",
-              9, theme.MUTED, anchor="w").pack(anchor="w", padx=10, pady=(2, 6))
+        native_label(texts, "项目地址：https://github.com/WW-Ares/WizFlow    开源协议：GPL-2.0",
+              9, theme.MUTED, bg=theme.BG2, anchor="w").pack(anchor="w", padx=10, pady=(2, 6))
         btns = ctk.CTkFrame(body, fg_color="transparent")
         btns.pack(side="right", padx=(10, 0))
         self._btn(btns, "打开项目主页", self._open_project, width=118,
@@ -220,19 +302,37 @@ class SettingsPageMixin:
             threading.Thread(target=self._disable_vd_bg, daemon=True).start()
 
     def _refresh_vd_status(self):
-        try:
-            from core.vdisplay import keepalive
-            st = keepalive.status()
-            if st.get("enabled"):
-                self.vd_status.configure(
-                    text="状态：内置会话保活运行中 · 已微动 %d 次 · 当前空闲 %.1f 秒"
-                         % (st.get("nudges", 0), st.get("idle_ms", 0) / 1000.0),
-                    text_color=theme.OK)
-            else:
-                self.vd_status.configure(text="状态：未启用（纯内置，不依赖第三方驱动）",
-                                         text_color=theme.MUTED)
-        except Exception as exc:
-            self.vd_status.configure(text="状态读取失败：%s" % exc, text_color=theme.WARN)
+        if getattr(self, "_vd_status_loading", False):
+            return
+        self._vd_status_loading = True
+        self.vd_status.configure(text="状态：检测中…", text_color=theme.MUTED)
+
+        def work():
+            st, err = {}, ""
+            try:
+                from core.vdisplay import keepalive
+                st = keepalive.status()
+            except Exception as exc:
+                err = str(exc)
+            self.ui_queue.put(("keepalive_status", st, err))
+
+        threading.Thread(target=work, name="keepalive-status", daemon=True).start()
+
+    def _apply_vd_status(self, st: dict, err: str = ""):
+        self._vd_status_loading = False
+        if not hasattr(self, "vd_status"):
+            return
+        if err:
+            self.vd_status.configure(text="状态读取失败：%s" % err, text_color=theme.WARN)
+            return
+        if st.get("enabled"):
+            self.vd_status.configure(
+                text="状态：内置会话保活运行中 · 已微动 %d 次 · 当前空闲 %.1f 秒"
+                     % (st.get("nudges", 0), st.get("idle_ms", 0) / 1000.0),
+                text_color=theme.OK)
+        else:
+            self.vd_status.configure(text="状态：未启用（纯内置，不依赖第三方驱动）",
+                                     text_color=theme.MUTED)
 
     def _force_vd_off(self):
         self.vd_var.set(False)
@@ -277,6 +377,11 @@ class SettingsPageMixin:
             self.ui_queue.put(("vdd", "off", str(exc)))
 
     def _on_parsec_result(self, kind: str, err: str):
+        if not hasattr(self, "parsec_status"):
+            if err and kind == "install":
+                self.cfg.set("vdisplay_parsec", False)
+                self.cfg.save()
+            return
         if kind == "off":
             self.parsec_status.configure(text="状态：已关闭", text_color=theme.MUTED)
             return
@@ -297,33 +402,53 @@ class SettingsPageMixin:
             self._toast("Parsec VDD 驱动及残留已清理", "ok")
 
     def _refresh_parsec_status(self):
-        try:
-            from core import vdisplay_parsec as vp
-            st = vp.status()
-            residual = vp.residual_info()
-            if st.get("enabled") and st.get("active", 0) > 0:
-                text = "状态：虚拟屏运行中 · 当前 %d 块 · 心跳 50ms" % st.get("active", 0)
-                color = theme.OK
-            elif st.get("enabled"):
-                text = "状态：已启用，虚拟屏尚未激活（请检查设备管理器）"
-                color = theme.WARN
-            elif st.get("installed"):
-                text = "状态：驱动已安装 · 未启用"
-                color = theme.MUTED
-            elif residual.get("error"):
-                text = "状态：残留检测失败：%s" % residual.get("error")
-                color = theme.WARN
-            elif residual.get("devices") or residual.get("packages"):
-                text = ("状态：检测到 Parsec 残留 · 设备 %d 个 · 驱动包 %d 个"
-                        % (len(residual.get("devices") or []),
-                           len(residual.get("packages") or [])))
-                color = theme.WARN
-            else:
-                text = "状态：驱动未安装（启用时会自动安装）"
-                color = theme.MUTED
-            self.parsec_status.configure(text=text, text_color=color)
-        except Exception as exc:
-            self.parsec_status.configure(text="状态读取失败：%s" % exc, text_color=theme.WARN)
+        if getattr(self, "_parsec_status_loading", False):
+            return
+        self._parsec_status_loading = True
+        self.parsec_status.configure(text="状态：检测中…（正在查询驱动与残留）",
+                                     text_color=theme.MUTED)
+
+        def work():
+            st, residual, err = {}, {}, ""
+            try:
+                from core import vdisplay_parsec as vp
+                st = vp.status()
+                residual = vp.residual_info()
+            except Exception as exc:
+                err = str(exc)
+            self.ui_queue.put(("parsec_status", st, residual, err))
+
+        threading.Thread(target=work, name="parsec-status", daemon=True).start()
+
+    def _apply_parsec_status(self, st: dict, residual: dict, err: str = ""):
+        self._parsec_status_loading = False
+        if not hasattr(self, "parsec_status"):
+            return
+        if err:
+            self.parsec_status.configure(text="状态读取失败：%s" % err,
+                                         text_color=theme.WARN)
+            return
+        if st.get("enabled") and st.get("active", 0) > 0:
+            text = "状态：虚拟屏运行中 · 当前 %d 块 · 心跳 50ms" % st.get("active", 0)
+            color = theme.OK
+        elif st.get("enabled"):
+            text = "状态：已启用，虚拟屏尚未激活（请检查设备管理器）"
+            color = theme.WARN
+        elif st.get("installed"):
+            text = "状态：驱动已安装 · 未启用"
+            color = theme.MUTED
+        elif residual.get("error"):
+            text = "状态：残留检测失败：%s" % residual.get("error")
+            color = theme.WARN
+        elif residual.get("devices") or residual.get("packages"):
+            text = ("状态：检测到 Parsec 残留 · 设备 %d 个 · 驱动包 %d 个"
+                    % (len(residual.get("devices") or []),
+                       len(residual.get("packages") or [])))
+            color = theme.WARN
+        else:
+            text = "状态：驱动未安装（启用时会自动安装）"
+            color = theme.MUTED
+        self.parsec_status.configure(text=text, text_color=color)
 
     def _force_parsec_off(self):
         self.parsec_var.set(False)
