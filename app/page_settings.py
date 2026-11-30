@@ -11,7 +11,7 @@ import customtkinter as ctk
 from config import CONFIG_FILE, ICONS_DIR, LOGS_DIR, ROOT
 from core.hotkeys import hotkey_conflicts, normalize_hotkey
 from . import theme
-from .widgets import Card, KeyCaptureEntry, Tooltip, label, native_label
+from .widgets import Card, KeyCaptureEntry, Tooltip, label
 
 
 class SettingsPageMixin:
@@ -130,11 +130,11 @@ class SettingsPageMixin:
         toprow = self._settings_toprow
         paths = Card(toprow, "路径与工具", "常用位置一键打开")
         paths.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        native_label(paths.body, ROOT, 9, theme.MUTED, anchor="w", justify="left",
+        label(paths.body, ROOT, 9, theme.MUTED, anchor="w", justify="left",
               wraplength=420).pack(anchor="w")
-        native_label(paths.body, "脚本：scripts/    图标：icons/", 9, theme.MUTED,
+        label(paths.body, "脚本：scripts/    图标：icons/", 9, theme.MUTED,
               anchor="w").pack(anchor="w", pady=(4, 0))
-        native_label(paths.body, "日志：logs/    配置：config.json", 9, theme.MUTED,
+        label(paths.body, "日志：logs/    配置：config.json", 9, theme.MUTED,
               anchor="w").pack(anchor="w", pady=(2, 0))
         btns = ctk.CTkFrame(paths.body, fg_color="transparent")
         btns.pack(fill="x", pady=(10, 0))
@@ -180,9 +180,9 @@ class SettingsPageMixin:
         self._btn(row, "清理残留", self._cleanup_parsec_residual, width=84).pack(side="left")
         self._btn(row, "刷新状态", self._refresh_parsec_status, width=84).pack(side="left", padx=6)
         self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left")
-        native_label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
+        label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
             anchor="w", pady=(8, 0))
-        native_label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
+        label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
 
     def _build_settings_vd_section(self, page):
         keep = self._settings_keep
@@ -199,9 +199,9 @@ class SettingsPageMixin:
         row.pack(fill="x", pady=(4, 0))
         self._btn(row, "刷新状态", self._refresh_vd_status, width=84).pack(side="left")
         self._btn(row, "立即关闭", self._force_vd_off, width=84).pack(side="left", padx=6)
-        native_label(vd.body, "纯 Windows API：SetThreadExecutionState + 空闲输入微动。", 9).pack(
+        label(vd.body, "纯 Windows API：SetThreadExecutionState + 空闲输入微动。", 9).pack(
             anchor="w", pady=(8, 0))
-        native_label(vd.body, "组策略强制锁屏时无法绕过。", 9).pack(anchor="w")
+        label(vd.body, "组策略强制锁屏时无法绕过。", 9).pack(anchor="w")
 
     def _build_settings_about_section(self, page):
         about = Card(page, "关于 WizFlow", "项目介绍")
@@ -210,14 +210,14 @@ class SettingsPageMixin:
         body.pack(fill="both", expand=True)
         texts = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=8)
         texts.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=4)
-        native_label(texts, "WizFlow 是面向 Windows 的工作流自动化工具：键鼠录制回放、图片识别、区域监控、脚本编排与虚拟屏保活。",
-              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
+        label(texts, "WizFlow 是面向 Windows 的工作流自动化工具：键鼠录制回放、图片识别、区域监控、脚本编排与虚拟屏保活。",
+              9, theme.MUTED, anchor="w", justify="left", wraplength=740).pack(
             anchor="w", padx=10, pady=(6, 0))
-        native_label(texts, "适合办公重复录入、表单登记、批量修改与界面巡检，也可用于游戏自动化；建议以管理员身份运行。",
-              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
+        label(texts, "适合办公重复录入、表单登记、批量修改与界面巡检，也可用于游戏自动化；建议以管理员身份运行。",
+              9, theme.MUTED, anchor="w", justify="left", wraplength=740).pack(
             anchor="w", padx=10, pady=(2, 0))
-        native_label(texts, "项目地址：https://github.com/WW-Ares/WizFlow    开源协议：GPL-2.0",
-              9, theme.MUTED, bg=theme.BG2, anchor="w").pack(anchor="w", padx=10, pady=(2, 6))
+        label(texts, "项目地址：https://github.com/WW-Ares/WizFlow    开源协议：GPL-2.0",
+              9, theme.MUTED, anchor="w").pack(anchor="w", padx=10, pady=(2, 6))
         btns = ctk.CTkFrame(body, fg_color="transparent")
         btns.pack(side="right", padx=(10, 0))
         self._btn(btns, "打开项目主页", self._open_project, width=118,
