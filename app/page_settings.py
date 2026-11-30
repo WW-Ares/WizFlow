@@ -215,35 +215,27 @@ class SettingsPageMixin:
         left = ctk.CTkFrame(body, fg_color="transparent")
         left.grid(row=0, column=0, sticky="nsew", padx=(6, 14), pady=2)
 
-        hero_text = ctk.CTkFrame(left, fg_color="transparent")
-        hero_text.pack(fill="x", anchor="w")
-        ctk.CTkLabel(hero_text, text="WizFlow",
-                     font=(theme.FONT, theme.fs(18), "bold"),
-                     text_color=theme.TEXT).pack(anchor="w")
-        native_label(hero_text, "把重复的 Windows 操作，变成可回放的自动化流程。",
-                     9, theme.ACCENT, anchor="w", justify="left",
-                     wraplength=640).pack(anchor="w", pady=(1, 0))
+        native_label(left, "把重复的 Windows 操作，变成可回放的自动化流程。",
+                     10, theme.ACCENT, anchor="w", justify="left",
+                     wraplength=720).pack(anchor="w", pady=(1, 0))
 
         native_label(
             left,
             "WizFlow 是一款本地运行的 Windows 工作流自动化工具。通过键鼠录制回放、"
             "图像识别与区域监控，把表单录入、状态巡检、批量操作和固定点击流程串成"
-            "可重复执行的脚本；脚本、图标和配置均保存在本机。",
+            "可重复执行的脚本；脚本、图标和配置均保存在本机。适合办公录入、界面巡检、"
+            "游戏日常和固定流程演示。",
             9, theme.TEXT, anchor="w", justify="left", wraplength=720,
         ).pack(anchor="w", pady=(8, 3))
 
         tags = ctk.CTkFrame(left, fg_color="transparent")
-        tags.pack(anchor="w", fill="x", pady=(3, 2))
-        for i, text in enumerate(("键鼠录制", "图像识别", "区域监控",
-                                  "脚本编排", "本地运行", "虚拟屏保活")):
+        tags.pack(anchor="w", fill="x", pady=(5, 2))
+        for i, text in enumerate(("键鼠录制回放", "图像识别", "脚本编排", "本地运行")):
             ctk.CTkLabel(
-                tags, text=text, height=23, corner_radius=11,
+                tags, text=text, height=30, corner_radius=14,
                 fg_color=theme.CARD2, text_color=theme.TEXT,
-                font=(theme.FONT, theme.fs(8)), padx=9,
-            ).grid(row=0, column=i, sticky="w", padx=(0, 5), pady=2)
-
-        native_label(left, "适合：办公录入 · 界面巡检 · 游戏日常 · 固定流程演示",
-                     8, theme.MUTED, anchor="w").pack(anchor="w", pady=(3, 0))
+                font=(theme.FONT, theme.fs(10)), padx=12,
+            ).grid(row=0, column=i, sticky="w", padx=(0, 8), pady=3)
 
         info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=220)
         info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
