@@ -430,8 +430,9 @@ class ImagePanel(ctk.CTkLabel):
 def native_label(master, text: str, size=10, color=theme.MUTED,
                  bg=theme.CARD, **kwargs):
     """静态说明文字使用原生 Label，减少 CustomTkinter Canvas 重绘。"""
-    # Tk positive font sizes are points; CustomTkinter sizes are pixels.
-    kwargs.setdefault("font", (theme.FONT, -theme.fs(size)))
+    # Tk positive sizes are points; use a slightly larger pixel size to match CTkLabel.
+    pixel_size = max(10, theme.fs(size) + 4)
+    kwargs.setdefault("font", (theme.FONT, -pixel_size))
     return tk.Label(master, text=text, fg=color, bg=bg, **kwargs)
 
 

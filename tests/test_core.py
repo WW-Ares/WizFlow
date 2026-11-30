@@ -1586,7 +1586,8 @@ def test_native_label_pixel_font():
     with patch.object(widgets.tk, "Label") as mocked:
         widgets.native_label(None, "settings", 9)
     font = mocked.call_args.kwargs["font"]
-    assert font == (widgets.theme.FONT, -widgets.theme.fs(9)), font
+    expected = max(10, widgets.theme.fs(9) + 4)
+    assert font == (widgets.theme.FONT, -expected), font
     return "native Label uses pixel font size"
 
 
