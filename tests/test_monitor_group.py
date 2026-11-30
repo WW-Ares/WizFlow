@@ -312,11 +312,106 @@ def test_all_link_no_repeat():
     return "all link fires once while present"
 
 
+
+def test_node_miss_action_runs_independently():
+    tmp = Path(tempfile.mkdtemp(prefix="wiz_mr_miss_"))
+    a, _b = make_templates(tmp)
+    g = base_group(a, a, [{"type": "move", "position": "center"}],
+                   [{"type": "move", "position": "center"}],
+                   max_actions=1, run_mode="continuous")
+    g["rules"] = g["rules"][:1]
+    g["rules"][0]["present_ms"] = 0
+    g["rules"][0]["absent_ms"] = 30
+    g["rules"][0]["miss_actions"] = [{"type": "move", "position": "absolute", "point": [9, 9]}]
+    g["rules"][0]["fires_per_absence"] = 1
+    g["rules"][0]["miss_cooldown_ms"] = 0
+    g["exec_policy"]["timeout_ms"] = 0
+    moves = []
+    p = make_player(moves)
+    stop = threading.Event()
+    started = time.perf_counter()
+    old_grab = mr.grab
+    old_match = mr.match_rule
+    mr.grab = lambda _region: object()
+    mr.match_rule = lambda *_a, **_k: MatchResult(
+        score=1.0 if time.perf_counter() - started < 0.12 else 0.0,
+        x=10, y=10, w=8, h=8)
+    try:
+        t = threading.Thread(target=lambda: MonitorEngine(TemplateMatcher()).run(
+            g, p, tmp, stop, threading.Event(), lambda *x: None), daemon=True)
+        t.start()
+        time.sleep(0.42)
+        stop.set()
+        t.join(timeout=2)
+    finally:
+        mr.grab = old_grab
+        mr.match_rule = old_match
+    assert any(pos == (9, 9) for pos in moves), moves
+    return "node miss action executes independently"
+
+
+def test_node_timeout_actions_run():
+    tmp = Path(tempfile.mkdtemp(prefix="wiz_mr_timeout_action_"))
+    a, _b = make_templates(tmp)
+    g = base_group(a, a, [{"type": "move", "position": "center"}],
+                   [{"type": "move", "position": "center"}],
+                   max_actions=1, run_mode="once")
+    g["rules"] = g["rules"][:1]
+    g["timeout_actions"] = [{"type": "move", "position": "absolute", "point": [7, 7]}]
+    g["exec_policy"]["timeout_ms"] = 80
+    moves = []
+    p = make_player(moves)
+    old_grab = mr.grab
+    old_match = mr.match_rule
+    mr.grab = lambda _region: object()
+    mr.match_rule = lambda *_a, **_k: MatchResult(score=0.0, x=0, y=0, w=1, h=1)
+    try:
+        result = MonitorEngine(TemplateMatcher()).run(
+            g, p, tmp, threading.Event(), threading.Event(), lambda *x: None)
+    finally:
+        mr.grab = old_grab
+        mr.match_rule = old_match
+    assert result == "timeout", result
+    assert moves == [(7, 7)], moves
+    return "node timeout actions execute once"
+
+
+def test_node_wait_checks_at_least_one_frame():
+    tmp = Path(tempfile.mkdtemp(prefix="wiz_mr_frame_"))
+    a, _b = make_templates(tmp)
+    g = base_group(a, a, [{"type": "move", "position": "center"}],
+                   [{"type": "move", "position": "center"}],
+                   max_actions=1, run_mode="once")
+    g["rules"] = g["rules"][:1]
+    g["exec_policy"]["timeout_ms"] = 1
+    count = {"n": 0}
+    old_grab = mr.grab
+    old_match = mr.match_rule
+
+    def fake_match(*_a, **_k):
+        count["n"] += 1
+        return MatchResult(score=0.0, x=0, y=0, w=1, h=1)
+
+    mr.grab = lambda _region: object()
+    mr.match_rule = fake_match
+    try:
+        MonitorEngine(TemplateMatcher()).run(
+            g, make_player([]), tmp, threading.Event(), threading.Event(),
+            lambda *x: None)
+    finally:
+        mr.grab = old_grab
+        mr.match_rule = old_match
+    assert count["n"] >= 1, count
+    return "finite wait checks at least one frame"
+
+
 def main():
     tests = [test_order, test_two_actions, test_exclusive, test_all_link, test_require_absence,
              test_absent_grace_preserves_fires, test_absent_window_resets_fires,
              test_timeout_policy_actions, test_action_variants_dryrun,
-             test_player_monitor_group, test_all_link_no_repeat]
+             test_player_monitor_group, test_all_link_no_repeat,
+             test_node_miss_action_runs_independently,
+             test_node_timeout_actions_run, test_node_wait_checks_at_least_one_frame]
     failed = 0
     for fn in tests:
         try:

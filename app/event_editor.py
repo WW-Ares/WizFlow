@@ -21,7 +21,7 @@ from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
 from .action_list import ActionList
 from core.screen import grab, to_ctk_image, load_image
-from .widgets import AutoScrollFrame, label
+from .widgets import AutoScrollFrame, Card, label
 from .window_icon import apply_window_icon
 
 KIND_CLICK = "鼠标点击"
@@ -481,8 +481,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         row = self._row()
         self._field_label(row, "识别参数")
         for key, text, default, src_key in (("threshold", "阈值", 0.85, "threshold"),
-                                             ("poll", "轮询", 150, "poll_ms"),
-                                             ("timeout", "超时", 8000, "timeout_ms")):
+                                             ("poll", "轮询", 150, "poll_ms")):
             label(row, text, 10, theme.MUTED).pack(side="left", padx=(4, 2))
             self.vars[key] = tk.StringVar(value="%g" % float(ev.get(src_key, default) or default))
             self._entry(row, 70, self.vars[key]).pack(side="left", padx=(0, 10))
@@ -501,29 +500,74 @@ class EventEditorDialog(ctk.CTkToplevel):
                                             fg_color=theme.CARD, corner_radius=8)
         self.tpl_thumb_label.pack(side="left")
         row = self._row()
-        self._field_label(row, "执行方式")
-        wm = str(ev.get("wait_mode", "timeout") or "timeout")
-        wm_rev = {"once": "单次判断", "timeout": "限时等待", "forever": "一直等待"}
-        self.wait_mode_var = tk.StringVar(value=wm_rev.get(wm, "限时等待"))
-        ctk.CTkOptionMenu(row, variable=self.wait_mode_var,
-                          values=["单次判断", "限时等待", "一直等待"], width=120, height=28,
-                          fg_color=theme.CARD2, button_color=theme.LINE,
-                          font=(theme.FONT, theme.fs(10))).pack(side="left")
-        label(row, "等待", 10, theme.MUTED).pack(side="left", padx=(10, 2))
-        self.wait_ms_var = tk.StringVar(value=str(int(ev.get("wait_ms", ev.get("timeout_ms", 8000)) or 0)))
-        self._entry(row, 78, self.wait_ms_var).pack(side="left")
-        label(row, "ms（单次判断忽略）", 9, theme.MUTED).pack(side="left", padx=4)
+        self._field_label(row, "命中后")
+        self.run_mode_var = tk.StringVar(value="完成当前步骤")
+        ctk.CTkOptionMenu(
+            row, variable=self.run_mode_var,
+            values=["完成当前步骤", "保持监控"], width=130, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(10)),
+            command=lambda _v: self._refresh_monitor_policy_fields()).pack(side="left")
 
-        label(self.body, "命中时动作", 10, theme.TEXT).pack(anchor="w", padx=4, pady=(8, 2))
-        self.hit_actions = ActionList(self.body, ev.get("on_hit"), height=90, inline=True)
-        self.hit_actions.pack(fill="x", padx=4)
-        label(self.body, "未命中 / 超时动作", 10, theme.TEXT).pack(anchor="w", padx=4, pady=(8, 2))
-        self.miss_actions = ActionList(self.body, ev.get("on_miss"), height=90, inline=True)
-        self.miss_actions.pack(fill="x", padx=4)
+        row = self._row()
+        self._field_label(row, "时间上限")
+        self.time_limit_mode_var = tk.StringVar(value="最多等待")
+        self.time_limit_menu = ctk.CTkOptionMenu(
+            row, variable=self.time_limit_mode_var,
+            values=["最多等待", "不限时"], width=110, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(10)),
+            command=lambda _v: self._refresh_monitor_policy_fields())
+        self.time_limit_menu.pack(side="left")
+        self.time_limit_var = tk.StringVar(value="8000")
+        self.time_limit_entry = self._entry(row, 90, self.time_limit_var)
+        self.time_limit_entry.pack(side="left", padx=8)
+        self.time_limit_unit = label(row, "ms", 10, theme.MUTED)
+        self.time_limit_unit.pack(side="left")
+
+        row = self._row()
+        self._field_label(row, "超时后")
+        self.after_timeout_var = tk.StringVar(value="继续下一步")
+        ctk.CTkOptionMenu(
+            row, variable=self.after_timeout_var,
+            values=["继续下一步", "停止当前脚本"], width=130, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(10))).pack(side="left")
+
+        action_row = ctk.CTkFrame(self.body, fg_color="transparent")
+        action_row.pack(fill="x", padx=4, pady=(10, 4))
+        action_row.grid_columnconfigure(0, weight=1, uniform="monitor_actions")
+        action_row.grid_columnconfigure(1, weight=1, uniform="monitor_actions")
+
+        hit_card = Card(action_row, "命中动作", "图标命中后按顺序执行")
+        hit_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        self.hit_actions = ActionList(hit_card.body, ev.get("on_hit"), height=100, inline=True)
+        self.hit_actions.pack(fill="x")
+
+        miss_card = Card(action_row, "未命中 / 超时动作", "到达时间上限仍未命中时执行")
+        miss_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        self.timeout_actions = ActionList(miss_card.body, ev.get("on_miss"), height=100, inline=True)
+        self.timeout_actions.pack(fill="x")
+
+        self._refresh_monitor_policy_fields()
         self._hint("脚本内节点不能暂停/停止当前脚本，只能运行子脚本或停止整个回放。"
                    "「框选区域」直接在屏幕上拖拽；「从画面圈选」在当前区域截图里裁剪图标。")
         self.after(150, self._refresh_monitor_thumb)
         self.after(180, self._refresh_tpl_thumb)
+
+    def _refresh_monitor_policy_fields(self):
+        if not hasattr(self, "run_mode_var"):
+            return
+        keep = self.run_mode_var.get() == "保持监控"
+        if hasattr(self, "time_limit_entry"):
+            values = ["最多运行", "不限时"] if keep else ["最多等待", "不限时"]
+            if str(self.time_limit_mode_var.get()) not in values:
+                self.time_limit_mode_var.set(values[0])
+            if hasattr(self, "time_limit_menu"):
+                self.time_limit_menu.configure(values=values)
+            unlimited = self.time_limit_mode_var.get() == "不限时"
+            self.time_limit_entry.configure(state="disabled" if unlimited else "normal")
+            self.time_limit_unit.configure(text="" if unlimited else "ms")
 
     def _monitor_region(self):
         try:
@@ -808,28 +852,35 @@ class EventEditorDialog(ctk.CTkToplevel):
                 return None
             thr = max(0.05, min(0.999, float(self._num("threshold"))))
             poll = max(20, int(self._num("poll")))
-            mode = {"单次判断": "once", "限时等待": "timeout",
-                    "一直等待": "forever"}.get(self.wait_mode_var.get(), "timeout")
-            try:
-                wait_ms = max(0, int(float(self.wait_ms_var.get() or 0)))
-            except Exception:
-                wait_ms = 8000
+            run_mode = "continuous" if self.run_mode_var.get() == "保持监控" else "once"
+            timeout_mode = self.time_limit_mode_var.get()
+            if timeout_mode == "不限时":
+                timeout_ms = 0
+            else:
+                try:
+                    timeout_ms = max(1, int(float(self.time_limit_var.get() or 8000)))
+                except Exception:
+                    timeout_ms = 8000
             on_hit = self.hit_actions.get() if hasattr(self, "hit_actions") else []
-            on_miss = self.miss_actions.get() if hasattr(self, "miss_actions") else []
-            timeout_ms = 100 if mode == "once" else (wait_ms if mode == "timeout" else 0)
+            on_miss = self.timeout_actions.get() if hasattr(self, "timeout_actions") else []
             group = {
                 "type": "monitor_group", "schema": 2, "name": name, "delay": delay,
                 "region": region, "capture_mode": "screen", "poll_ms": max(20, poll),
                 "match_mode": "any", "max_actions_per_tick": 1,
                 "step_timeout_ms": 3000,
-                "exec_policy": {"run_mode": "once", "timeout_ms": timeout_ms,
-                                "on_timeout": "continue"},
+                "exec_policy": {
+                    "run_mode": run_mode, "timeout_ms": timeout_ms,
+                    "on_timeout": "stop_script" if self.after_timeout_var.get() == "停止当前脚本" else "continue",
+                },
+                "timeout_actions": on_miss,
                 "rules": [{
                     "id": "r1", "name": name, "enabled": True,
                     "templates": [tpl], "template_rect": [], "roi": [],
                     "threshold": round(thr, 3), "multiscale": True, "priority": 50,
                     "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,
-                    "fires_per_present": 1, "recheck": True, "actions": on_hit,
+                    "fires_per_present": 1, "fires_per_absence": 1,
+                    "miss_cooldown_ms": 0, "miss_actions": [],
+                    "recheck": True, "actions": on_hit,
                 }],
                 "links": [],
             }

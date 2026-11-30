@@ -604,7 +604,8 @@ class RuleDialog(ctk.CTkToplevel):
         e_absent.grid(row=1, column=5, sticky="w", padx=(6, 10))
         Tooltip(e_absent, "连续消失超过该时长才算消失（ms）；用于忽略短暂遮挡")
 
-        label(grid, "轮询ms", 9, theme.MUTED).grid(row=2, column=0, sticky="w", pady=3)
+        self.poll_label = label(grid, "轮询ms", 9, theme.MUTED)
+        self.poll_label.grid(row=2, column=0, sticky="w", pady=3)
         self.poll_box = poll_box = ctk.CTkFrame(grid, fg_color="transparent")
         poll_box.grid(row=2, column=1, sticky="w", padx=(6, 28), pady=3)
         self.poll_var = tk.StringVar(value=str(self.rule.get("poll_ms", 0)))
@@ -738,7 +739,7 @@ class RuleDialog(ctk.CTkToplevel):
         if self.scope == "node":
             try:
                 self.poll_box.grid_remove()
-                self.miss_card.grid_remove()
+                self.poll_label.grid_remove()
             except Exception:
                 pass
 
@@ -1011,9 +1012,7 @@ class RuleDialog(ctk.CTkToplevel):
         roi = self.roi
         if len(roi) == 4 and roi[2] > 0 and (roi[0] < 0 or roi[1] < 0):
             issues.append("二级范围坐标不能为负")
-        action_groups = [("命中动作", self.actions)]
-        if self.scope != "node":
-            action_groups.append(("消失动作", self.miss_actions))
+        action_groups = [("命中动作", self.actions), ("消失动作", self.miss_actions)]
         for title, acts in action_groups:
             for a in acts:
                 if (str(a.get("type")) == "script" and str(a.get("op", "run")) == "run"
@@ -1040,12 +1039,12 @@ class RuleDialog(ctk.CTkToplevel):
         r["template_rect"] = list(self.template_rect)
         r["roi"] = list(self.roi)
         r["actions"] = list(self.actions)
+        r["miss_actions"] = list(self.miss_actions)
+        r["fires_per_absence"] = max(0, int(float(self.miss_fires_var.get() or 0)))
+        r["miss_cooldown_ms"] = max(0, int(float(self.miss_cooldown_var.get() or 0)))
         if self.scope != "node":
-            r["miss_cooldown_ms"] = max(0, int(float(self.miss_cooldown_var.get() or 0)))
-            r["fires_per_absence"] = max(0, int(float(self.miss_fires_var.get() or 0)))
             r["poll_ms"] = max(0, int(float(self.poll_var.get() or 0)))
             r["resident"] = bool(self.resident_var.get()) and bool(r["enabled"])
-            r["miss_actions"] = list(self.miss_actions)
             r["yield_to_script"] = bool(getattr(self, "yield_var", tk.BooleanVar(value=True)).get())
         gname = self.group_var.get()
         if gname == "（独立）":
@@ -1239,19 +1238,30 @@ class RulesEditorBase(ctk.CTkToplevel):
             policy = self.group.get("exec_policy") or exec_policy_from_group(self.group)
             prow = ctk.CTkFrame(top, fg_color="transparent")
             prow.pack(fill="x", padx=14, pady=(0, 10))
-            label(prow, "完成条件", 9, theme.MUTED).pack(side="left")
+            label(prow, "命中后", 9, theme.MUTED).pack(side="left")
             self.run_mode_var = tk.StringVar(
-                value="命中一次后完成" if policy.get("run_mode") == "once" else "持续监控")
+                value="完成当前步骤" if policy.get("run_mode") == "once" else "保持监控")
             ctk.CTkOptionMenu(
                 prow, variable=self.run_mode_var,
-                values=["命中一次后完成", "持续监控"], width=140, height=28,
+                values=["完成当前步骤", "保持监控"], width=130, height=28,
                 fg_color=theme.CARD2, button_color=theme.LINE,
                 command=lambda _v: self._refresh_node_policy_label()).pack(side="left", padx=6)
-            self.policy_wait_label = label(prow, "命中等待上限", 9, theme.MUTED)
+            self.policy_wait_label = label(prow, "等待上限", 9, theme.MUTED)
             self.policy_wait_label.pack(side="left", padx=(12, 0))
-            self.node_timeout_var = tk.StringVar(value=str(policy.get("timeout_ms", 8000)))
-            entry(prow, width=80, textvariable=self.node_timeout_var).pack(side="left", padx=6)
-            label(prow, "ms", 9, theme.MUTED).pack(side="left")
+            timeout = int(policy.get("timeout_ms", 8000) or 0)
+            self.node_time_limit_mode_var = tk.StringVar(
+                value="不限时" if timeout <= 0 else "最多等待")
+            self.node_time_limit_menu = ctk.CTkOptionMenu(
+                prow, variable=self.node_time_limit_mode_var,
+                values=["最多等待", "不限时"], width=110, height=28,
+                fg_color=theme.CARD2, button_color=theme.LINE,
+                command=lambda _v: self._refresh_node_policy_label())
+            self.node_time_limit_menu.pack(side="left", padx=6)
+            self.node_timeout_var = tk.StringVar(value=str(timeout or 8000))
+            self.node_timeout_entry = entry(prow, width=80, textvariable=self.node_timeout_var)
+            self.node_timeout_entry.pack(side="left", padx=6)
+            self.node_timeout_unit = label(prow, "ms", 9, theme.MUTED)
+            self.node_timeout_unit.pack(side="left")
             label(prow, "超时后", 9, theme.MUTED).pack(side="left", padx=(12, 0))
             self.after_timeout_var = tk.StringVar(
                 value="停止脚本" if policy.get("on_timeout") == "stop_script" else "继续下一步")
@@ -1322,8 +1332,22 @@ class RulesEditorBase(ctk.CTkToplevel):
     def _refresh_node_policy_label(self):
         if getattr(self, "mode", "") != "node" or not hasattr(self, "policy_wait_label"):
             return
-        self.policy_wait_label.configure(
-            text="命中等待上限" if self.run_mode_var.get() == "命中一次后完成" else "最长监控时间")
+        keep = self.run_mode_var.get() == "保持监控"
+        values = ["最多运行", "不限时"] if keep else ["最多等待", "不限时"]
+        current = self.node_time_limit_mode_var.get()
+        if current == "不限时":
+            pass
+        elif current not in values:
+            self.node_time_limit_mode_var.set(values[0])
+        elif current == "最多等待" and keep:
+            self.node_time_limit_mode_var.set("最多运行")
+        elif current == "最多运行" and not keep:
+            self.node_time_limit_mode_var.set("最多等待")
+        self.node_time_limit_menu.configure(values=values)
+        unlimited = self.node_time_limit_mode_var.get() == "不限时"
+        self.node_timeout_entry.configure(state="disabled" if unlimited else "normal")
+        self.node_timeout_unit.configure(text="" if unlimited else "ms")
+        self.policy_wait_label.configure(text="运行上限" if keep else "等待上限")
 
     def _collect(self):
         g = normalize_monitor_group(self.group, scope="node" if self.mode == "node" else "background")
@@ -1336,9 +1360,11 @@ class RulesEditorBase(ctk.CTkToplevel):
         g["links"] = self.group["links"]
         if self.mode == "node":
             g["step_timeout_ms"] = max(0, int(float(self.step_timeout_var.get() or 3000)))
+            timeout_ms = 0 if self.node_time_limit_mode_var.get() == "不限时" else max(
+                1, int(float(self.node_timeout_var.get() or 8000)))
             g["exec_policy"] = normalize_exec_policy({
-                "run_mode": "once" if self.run_mode_var.get() == "命中一次后完成" else "continuous",
-                "timeout_ms": max(0, int(float(self.node_timeout_var.get() or 0))),
+                "run_mode": "once" if self.run_mode_var.get() == "完成当前步骤" else "continuous",
+                "timeout_ms": timeout_ms,
                 "on_timeout": "stop_script" if self.after_timeout_var.get() == "停止脚本" else "continue",
             })
             return normalize_monitor_group(g, scope="node")

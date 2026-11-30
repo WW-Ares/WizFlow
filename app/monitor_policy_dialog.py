@@ -9,9 +9,9 @@ from core.monitor_rules import normalize_exec_policy
 from . import theme
 from .widgets import center_window, entry, label
 
-MODE_DISP = {"once": "命中一次后完成", "continuous": "持续监控"}
+MODE_DISP = {"once": "完成当前步骤", "continuous": "保持监控"}
 MODE_REV = {v: k for k, v in MODE_DISP.items()}
-TIMEOUT_DISP = {"limit": "最多等待", "forever": "一直等待"}
+TIMEOUT_DISP = {"limit": "最多等待", "forever": "不限时"}
 TIMEOUT_REV = {v: k for k, v in TIMEOUT_DISP.items()}
 AFTER_DISP = {"continue": "继续下一步", "stop_script": "停止当前脚本"}
 AFTER_REV = {v: k for k, v in AFTER_DISP.items()}
@@ -54,7 +54,7 @@ class MonitorPolicyDialog(ctk.CTkToplevel):
 
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", padx=18, pady=8)
-        label(row, "命中等待/最长监控", 11, theme.MUTED, width=140, anchor="w").pack(side="left")
+        label(row, "时间上限", 11, theme.MUTED, width=100, anchor="w").pack(side="left")
         mode = "limit" if self._policy["timeout_ms"] > 0 else "forever"
         self.timeout_mode_var = tk.StringVar(value=TIMEOUT_DISP[mode])
         ctk.CTkOptionMenu(row, variable=self.timeout_mode_var,
@@ -118,15 +118,15 @@ class MonitorPolicyDialog(ctk.CTkToplevel):
             timeout = 8000
         after = AFTER_REV.get(self.after_var.get(), "continue")
         if timeout <= 0:
-            wait = "未命中时一直等待"
+            wait = "不限时"
             tail = "节点只能通过命中或手动停止离开。"
         else:
-            wait = "未命中最多等待 %dms" % timeout
+            wait = "最多等待 %dms" % timeout
             tail = ("超时后继续下一步。" if after == "continue" else "超时后停止当前脚本。")
         if mode == "once":
-            text = "本次节点：命中一次并执行动作后完成；%s；%s" % (wait, tail)
+            text = "本次节点：完成当前步骤；%s；%s" % (wait, tail)
         else:
-            text = "本次节点：持续监控；%s；%s" % (wait, tail)
+            text = "本次节点：保持监控；%s；%s" % (wait, tail)
         self.summary.configure(text=text, text_color=theme.WARN if timeout <= 0 else theme.MUTED)
 
     def _confirm(self):

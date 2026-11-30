@@ -104,13 +104,34 @@ def test_describe_group_priority_and_timeout():
     return "group description covers trigger and timeout"
 
 
+
+def test_node_normalize_keeps_miss_and_timeout_actions():
+    from core.monitor_rules import normalize_monitor_group
+    raw = {"region": [0, 0, 10, 10],
+           "timeout_actions": [{"type": "move"}],
+           "rules": [{"id": "r", "templates": ["a.png"],
+                      "actions": [{"type": "move"}],
+                      "miss_actions": [{"type": "move"}],
+                      "fires_per_absence": 2,
+                      "miss_cooldown_ms": 300}]}
+    node = normalize_monitor_group(raw, scope="node")
+    assert node["timeout_actions"] == [{"type": "move"}], node
+    assert node["rules"][0]["miss_actions"] == [{"type": "move"}], node
+    assert node["rules"][0]["fires_per_absence"] == 2, node
+    assert node["rules"][0]["miss_cooldown_ms"] == 300, node
+    bg = normalize_monitor_group(raw, scope="background")
+    assert "timeout_actions" not in bg, bg
+    return "node normalization keeps miss and timeout actions"
+
+
 def main():
     tests = [test_priority_sort_before_limit, test_all_waits_for_same_tick,
              test_sequence_waits_and_commits_only_on_fire,
              test_sequence_skips_exhausted_member,
              test_link_exclusive_uses_highest_priority,
              test_presence_tracker_rearms_after_absence,
-             test_describe_group_priority_and_timeout]
+             test_describe_group_priority_and_timeout,
+             test_node_normalize_keeps_miss_and_timeout_actions]
     failed = 0
     for fn in tests:
         try:

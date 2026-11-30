@@ -51,6 +51,7 @@ DEFAULTS_GROUP = {
     "window_hwnd": 0,
     "grace_ms": 600,
     "on_none_present": [],
+    "timeout_actions": [],
     "rules": [],
     "links": [],
 }
@@ -147,8 +148,7 @@ def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
     out["actions"] = [a for a in (d.get("actions") or []) if isinstance(a, dict)]
     out["miss_actions"] = [a for a in (d.get("miss_actions") or []) if isinstance(a, dict)]
     if scope == "node":
-        for key in ("miss_actions", "fires_per_absence", "miss_cooldown_ms", "poll_ms",
-                    "resident", "yield_to_script"):
+        for key in ("poll_ms", "resident", "yield_to_script"):
             out.pop(key, None)
     return out
 
@@ -193,10 +193,13 @@ def normalize_monitor_group(d: dict, scope: str = "background",
     out["window_hwnd"] = _i(d.get("window_hwnd", 0), 0)
     if scope == "node":
         out["exec_policy"] = exec_policy_from_group(d)
+        out["timeout_actions"] = [a for a in (d.get("timeout_actions") or [])
+                                  if isinstance(a, dict)]
         out.pop("grace_ms", None)
         out.pop("on_none_present", None)
     else:
         out.pop("exec_policy", None)
+        out.pop("timeout_actions", None)
         out["grace_ms"] = max(0, _i(d.get("grace_ms", 600), 600))
         out["on_none_present"] = [a for a in (d.get("on_none_present") or [])
                                   if isinstance(a, dict)]
@@ -359,8 +362,11 @@ class MonitorEngine:
             return ("error", "no_template")
 
         by_id = {r["id"]: r for r in rules}
-        node_has_input = any(actions_have_input(r.get("actions")) for r in rules)
+        node_has_input = any(actions_have_input(r.get("actions")) or
+                             actions_have_input(r.get("miss_actions")) for r in rules)
         if any(actions_have_input(l.get("actions")) for l in links):
+            node_has_input = True
+        if actions_have_input(group.get("timeout_actions")):
             node_has_input = True
         if node_has_input:
             ARBITER.claim(owner_id, set().union(*(ARBITER.keys_for_rule(r) for r in rules)))
@@ -403,6 +409,8 @@ class MonitorEngine:
                 continue
 
             now = time.monotonic()
+            miss_fired_this = False
+            miss_completion_candidate = False
             for rule in rules:
                 rid = rule["id"]
                 st = states[rid]
@@ -424,7 +432,46 @@ class MonitorEngine:
                 st.score = float(res.score)
                 st.center = tuple(res.center)
                 st.last_res = res
+                was_present = bool(st.present)
                 tracker.update(rule, st, res.score >= rule["threshold"], now)
+                if was_present and not st.present and rule.get("miss_actions"):
+                    fires_absence = max(0, int(rule.get("fires_per_absence", 1) or 0))
+                    if fires_absence and st.absence_fires >= fires_absence:
+                        continue
+                    cooldown = max(0, int(rule.get("miss_cooldown_ms",
+                                                   rule.get("cooldown_ms", 0)) or 0)) / 1000.0
+                    if now - st.last_miss_fire < cooldown:
+                        continue
+                    miss_keys = ARBITER.keys_for_rule(rule)
+                    recent_bg = ARBITER.recent_background(
+                        miss_keys, max(1000, int(rule.get("miss_cooldown_ms", 0) or 0)))
+                    acts = list(rule.get("miss_actions") or [])
+                    if recent_bg:
+                        acts = [a for a in acts
+                                if str(a.get("type", "")).lower() not in INPUT_ACTION_TYPES]
+                    if not acts:
+                        continue
+                    ctx = ActionContext(str(rule.get("name", rid)), res,
+                                        (int(origin[0]) + region[0],
+                                         int(origin[1]) + region[1], region[2], region[3]),
+                                        frame, script_dir, rule)
+                    status = execute_actions(player, acts, ctx)
+                    if status == "stopped":
+                        return "stopped"
+                    if status == "stop_script":
+                        return "stop_script"
+                    if status == "stop_monitor":
+                        return "ok"
+                    if status == "input_busy":
+                        continue
+                    st.last_miss_fire = now
+                    st.absence_fires += 1
+                    miss_fired_this = True
+                    if not (rule.get("actions") or []):
+                        miss_completion_candidate = True
+                    if actions_have_input(acts):
+                        ARBITER.note_fire("script", miss_keys, True)
+                    on_status("消失：%s" % rule.get("name", rid), None)
 
             views = {}
             for rule in rules:
@@ -545,6 +592,8 @@ class MonitorEngine:
                     cycle_complete = True
 
             if run_mode == "once":
+                if not fired_this and miss_completion_candidate:
+                    return "ok"
                 if str(group.get("match_mode", "any")) != "sequence" and fired_this:
                     return "ok"
                 if str(group.get("match_mode", "any")) == "sequence" and cycle_complete:
@@ -552,6 +601,21 @@ class MonitorEngine:
 
             elapsed_ms = (time.monotonic() - t0 - paused_total) * 1000.0
             if timeout_ms > 0 and elapsed_ms >= timeout_ms:
+                timeout_actions = group.get("timeout_actions") or []
+                if timeout_actions:
+                    ctx = ActionContext("监控超时", MatchResult(),
+                                        (int(origin[0]) + region[0],
+                                         int(origin[1]) + region[1], region[2], region[3]),
+                                        frame, script_dir, group)
+                    status = execute_actions(player, timeout_actions, ctx)
+                    if status == "stopped":
+                        return "stopped"
+                    if status == "stop_script":
+                        return "stop_script"
+                    if status == "stop_monitor":
+                        return "ok"
+                    if status == "input_busy":
+                        stop_event.wait(0.05)
                 if on_timeout == "stop_script":
                     on_status("监控组超时，停止当前脚本", None)
                     return "stop_script"
