@@ -1466,7 +1466,7 @@ def test_execution_policy_defaults():
 
 def test_adaptive_poll_and_multiscale_defaults():
     from core.rules import RuleState, effective_poll_ms
-    from core.monitor_rules import DEFAULTS_RULE
+    from core.monitor_rules import DEFAULTS_GROUP, DEFAULTS_RULE
 
     rule = {"poll_ms": 0}
     group = {"poll_ms": 150}
@@ -1479,6 +1479,7 @@ def test_adaptive_poll_and_multiscale_defaults():
     state.present = False
     assert effective_poll_ms(rule, {"poll_ms": 150, "adaptive_poll": False}, state, 131.0) == 150
     assert DEFAULTS_RULE["multiscale"] is True
+    assert DEFAULTS_GROUP["adaptive_poll"] is True
     return "adaptive backoff + multiscale default ok"
 
 
