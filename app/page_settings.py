@@ -230,12 +230,13 @@ class SettingsPageMixin:
 
         tags = ctk.CTkFrame(left, fg_color="transparent")
         tags.pack(anchor="w", fill="x", pady=(5, 2))
-        for i, text in enumerate(("键鼠录制回放", "图像识别", "脚本编排", "本地运行")):
+        for i, text in enumerate(("键鼠录制", "图像识别", "组合任务", "规则回放",
+                                  "区域监控", "脚本编排", "本地运行")):
             ctk.CTkLabel(
                 tags, text=text, height=30, corner_radius=14,
                 fg_color=theme.CARD2, text_color=theme.TEXT,
-                font=(theme.FONT, theme.fs(10)), padx=12,
-            ).grid(row=0, column=i, sticky="w", padx=(0, 8), pady=3)
+                font=(theme.FONT, theme.fs(10)), padx=9,
+            ).grid(row=0, column=i, sticky="w", padx=(0, 5), pady=3)
 
         info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=220)
         info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
