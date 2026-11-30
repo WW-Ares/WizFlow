@@ -10,11 +10,11 @@ from PIL import Image, ImageTk
 from config import ICONS_DIR
 from core.screen import save_png, to_ctk_image
 from . import theme
-from .widgets import center_window, entry, label
+from .widgets import CleanToplevel, center_window, entry, label
 from .window_icon import apply_window_icon
 
 
-class IconCropDialog(ctk.CTkToplevel):
+class IconCropDialog(CleanToplevel):
     def __init__(self, master, region_shot_bgr, region_rect, default_name: str,
                  default_crop=None, on_save=None):
         super().__init__(master)

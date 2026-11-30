@@ -23,7 +23,7 @@ from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .area_select_dialog import AreaSelectDialog
 from .window_icon import apply_window_icon
-from .widgets import AutoScrollFrame, Card, Tooltip, center_window, entry, label
+from .widgets import AutoScrollFrame, Card, CleanToplevel, Tooltip, center_window, entry, label
 
 ACTION_TYPES = [
     ("click", "单击 / 双击 / 长按"),
@@ -523,7 +523,7 @@ class ActionDialog(ctk.CTkToplevel):
         center_window(self)
 
 
-class RuleDialog(ctk.CTkToplevel):
+class RuleDialog(CleanToplevel):
     def __init__(self, master, rule=None, links=None, region_shot=None, region=None,
                  default_name="规则", on_save=None, on_template_saved=None):
         super().__init__(master)
@@ -1130,7 +1130,7 @@ class LinkDialog(ctk.CTkToplevel):
         center_window(self)
 
 
-class RulesWindow(ctk.CTkToplevel):
+class RulesWindow(CleanToplevel):
     def __init__(self, master, group, region_shot, region, on_save=None, on_insert=None,
                  on_template_saved=None, show_policy=False):
         super().__init__(master)
