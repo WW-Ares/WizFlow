@@ -209,7 +209,7 @@ class SettingsPageMixin:
         body = ctk.CTkFrame(about.body, fg_color="transparent")
         body.pack(fill="both", expand=True)
         body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, minsize=250)
+        body.grid_columnconfigure(1, minsize=290)
         body.grid_rowconfigure(0, weight=1)
 
         left = ctk.CTkFrame(body, fg_color="transparent")
@@ -221,7 +221,7 @@ class SettingsPageMixin:
 
         native_label(
             left,
-            "　　WizFlow 是一款本地运行的 Windows 工作流自动化工具。\n"
+            "WizFlow 是一款本地运行的 Windows 工作流自动化工具。\n"
             "通过键鼠录制、图像识别和区域监控，把表单录入、状态巡检、批量操作及固定流程串成可重复执行的脚本。\n"
             "脚本、图标和配置均保存在本机，无需云端账号。",
             9, theme.TEXT, anchor="w", justify="left", wraplength=1000,
@@ -243,8 +243,10 @@ class SettingsPageMixin:
             8, theme.MUTED, anchor="w", justify="left", wraplength=840,
         ).pack(anchor="w", pady=(4, 0))
 
-        info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=250)
-        info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
+        right = ctk.CTkFrame(body, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
+        info = ctk.CTkFrame(right, fg_color=theme.BG2, corner_radius=10)
+        info.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.94, relheight=0.88)
         info.grid_columnconfigure(0, weight=1)
         info_rows = (
             "版本　　v%s" % APP_VERSION,
@@ -252,17 +254,17 @@ class SettingsPageMixin:
             "运行方式　本地离线",
         )
         for row, text in enumerate(info_rows):
-            ctk.CTkLabel(info, text=text, font=(theme.FONT, theme.fs(9)),
+            ctk.CTkLabel(info, text=text, font=(theme.FONT, theme.fs(10)),
                          text_color=theme.MUTED).grid(row=row, column=0, sticky="w",
                                                      padx=12, pady=(7 if row == 0 else 2, 1))
         ctk.CTkButton(info, text="开源协议　GPL-2.0", height=22, fg_color="transparent",
                       hover_color=theme.CARD2, text_color=theme.MUTED, anchor="w",
-                      font=(theme.FONT, theme.fs(9)),
+                      font=(theme.FONT, theme.fs(10)),
                       command=self._open_license).grid(
             row=3, column=0, sticky="ew", padx=6, pady=(1, 1))
-        ctk.CTkButton(info, text="项目主页", height=30, fg_color=theme.ACCENT,
+        ctk.CTkButton(info, text="项目主页", height=32, fg_color=theme.ACCENT,
                       hover_color=theme.ACCENT2, text_color="#04121f",
-                      font=(theme.FONT, theme.fs(10), "bold"),
+                      font=(theme.FONT, theme.fs(11), "bold"),
                       command=self._open_project).grid(
             row=4, column=0, sticky="ew", padx=10, pady=(6, 8))
 
