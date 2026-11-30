@@ -654,8 +654,17 @@ class RuleDialog(CleanToplevel):
                                           hover_color=theme.CARD2, font=(theme.FONT, theme.fs(9)),
                                           command=self._select_roi)
         self.btn_roi_pick.pack(side="left", padx=8)
-        Tooltip(self.btn_roi_pick, "只在框选的二级范围内搜索")
+        Tooltip(self.btn_roi_pick, "只在框选的二级范围内搜索；大区域建议设置二级范围以降低 CPU")
         self._refresh_roi_label()
+
+        label(grid, "缩放匹配", 9, theme.MUTED).grid(row=4, column=0, sticky="w", pady=(4, 2))
+        self.multiscale_var = tk.BooleanVar(value=bool(self.rule.get("multiscale", True)))
+        ms = ctk.CTkCheckBox(grid, text="允许图标尺寸变化（多尺度匹配）",
+                             variable=self.multiscale_var, font=(theme.FONT, theme.fs(9)))
+        ms.grid(row=4, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=(4, 2))
+        Tooltip(ms, "图标尺寸固定时取消勾选可明显降低 CPU；取消后只按原尺寸匹配")
+        label(grid, "大区域建议框选二级范围", 9, theme.MUTED).grid(
+            row=4, column=4, columnspan=2, sticky="w", padx=(18, 0), pady=(4, 2))
 
         icon_row = ctk.CTkFrame(top, fg_color="transparent")
         icon_row.pack(fill="x", padx=14, pady=(0, 6))
@@ -1009,6 +1018,7 @@ class RuleDialog(CleanToplevel):
         r["name"] = self.name_var.get().strip() or "规则"
         r["priority"] = int(float(self.priority_var.get() or 50))
         r["threshold"] = float(self.threshold_var.get())
+        r["multiscale"] = bool(self.multiscale_var.get())
         r["cooldown_ms"] = max(0, int(float(self.cooldown_var.get() or 0)))
         r["miss_cooldown_ms"] = max(0, int(float(self.miss_cooldown_var.get() or 0)))
         r["present_ms"] = max(0, int(float(self.present_ms_var.get() or 0)))
@@ -1188,6 +1198,13 @@ class RulesWindow(CleanToplevel):
         self.grace_var = tk.StringVar(value=str(self.group.get("grace_ms", 600)))
         entry(grid, width=70, textvariable=self.grace_var).grid(row=1, column=11, padx=6)
 
+        label(grid, "长期未命中", 10, theme.MUTED).grid(row=2, column=0, sticky="w", pady=4)
+        self.adaptive_var = tk.BooleanVar(value=bool(self.group.get("adaptive_poll", True)))
+        adaptive = ctk.CTkCheckBox(grid, text="自动降频（最高 500ms）", variable=self.adaptive_var,
+                                   font=(theme.FONT, theme.fs(9)))
+        adaptive.grid(row=2, column=1, columnspan=3, sticky="w", padx=6, pady=4)
+        Tooltip(adaptive, "持续未命中时逐步降低检测频率；图案命中后自动恢复原轮询速度")
+
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=16, pady=6)
         body.grid_columnconfigure(0, weight=3, uniform="rw")
@@ -1257,6 +1274,7 @@ class RulesWindow(CleanToplevel):
         apply_exec_policy(g, exec_policy_from_group(self.group))
         g["stop_on_match"] = bool(self.group.get("stop_on_match", False))
         g["grace_ms"] = max(0, int(float(self.grace_var.get() or 600)))
+        g["adaptive_poll"] = bool(self.adaptive_var.get())
         g["rules"] = self.group["rules"]
         g["links"] = self.group["links"]
         return normalize_monitor_group(g)

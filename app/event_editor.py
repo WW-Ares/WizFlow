@@ -489,6 +489,13 @@ class EventEditorDialog(ctk.CTkToplevel):
             self.vars[key] = tk.StringVar(value="%g" % float(ev.get(src_key, default) or default))
             self._entry(row, 70, self.vars[key]).pack(side="left", padx=(0, 10))
         row = self._row()
+        self._field_label(row, "匹配方式")
+        self.multiscale_var = tk.BooleanVar(value=bool(ev.get("multiscale", True)))
+        ctk.CTkCheckBox(row, text="允许图标尺寸变化（多尺度匹配）",
+                        variable=self.multiscale_var,
+                        font=(theme.FONT, theme.fs(10))).pack(side="left", padx=4)
+        label(row, "图标尺寸固定时关闭可降低 CPU", 9, theme.MUTED).pack(side="left", padx=8)
+        row = self._row()
         self._field_label(row, "区域缩略图")
         self.thumb_label = ctk.CTkLabel(row, text="点击「刷新预览」查看监控区域",
                                         font=(theme.FONT, theme.fs(10)),
@@ -822,7 +829,7 @@ class EventEditorDialog(ctk.CTkToplevel):
                   "threshold": round(thr, 3), "poll_ms": poll,
                   "timeout_ms": wait_ms if mode == "timeout" else 0,
                   "wait_mode": mode, "wait_ms": wait_ms,
-                  "multiscale": True, "delay": delay,
+                  "multiscale": bool(self.multiscale_var.get()), "delay": delay,
                   "on_hit": on_hit, "on_miss": on_miss, "on_timeout": on_miss}
             return [ev]
 

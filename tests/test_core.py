@@ -1464,6 +1464,24 @@ def test_execution_policy_defaults():
     return "execution policy defaults + legacy mapping ok"
 
 
+def test_adaptive_poll_and_multiscale_defaults():
+    from core.rules import RuleState, effective_poll_ms
+    from core.monitor_rules import DEFAULTS_RULE
+
+    rule = {"poll_ms": 0}
+    group = {"poll_ms": 150}
+    state = RuleState(miss_since=100.0)
+    assert effective_poll_ms(rule, group, state, 104.0) == 150
+    assert effective_poll_ms(rule, group, state, 106.0) == 250
+    assert effective_poll_ms(rule, group, state, 131.0) == 500
+    state.present = True
+    assert effective_poll_ms(rule, group, state, 131.0) == 150
+    state.present = False
+    assert effective_poll_ms(rule, {"poll_ms": 150, "adaptive_poll": False}, state, 131.0) == 150
+    assert DEFAULTS_RULE["multiscale"] is True
+    return "adaptive backoff + multiscale default ok"
+
+
 def test_hud_trace_format():
     from app.hud import CARD_H, HudWindow
 
@@ -1505,7 +1523,8 @@ def main():
              test_single_rule_insert_uses_once,
              test_hud_notice_click_collapse, test_vdd_residual_cleanup,
              test_single_instance_activation_event, test_player_trace_callback,
-             test_execution_policy_defaults, test_hud_trace_format]
+             test_execution_policy_defaults, test_hud_trace_format,
+             test_adaptive_poll_and_multiscale_defaults]
     failed = 0
     for fn in tests:
         try:
