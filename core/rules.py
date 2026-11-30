@@ -17,6 +17,19 @@ from .arbiter import ARBITER
 from .screen import TemplateMatcher
 
 
+def effective_poll_ms(rule: dict, group: dict, state: RuleState, now: float) -> int:
+    """Keep fast polling near activity and back off only during long absences."""
+    base = max(20, int(rule.get("poll_ms", 0) or group.get("poll_ms", 150) or 150))
+    if group.get("adaptive_poll", True) is False or state.present or not state.miss_since:
+        return base
+    age = max(0.0, now - state.miss_since)
+    if age >= 30.0:
+        return min(500, max(base, int(base * 10 / 3)))
+    if age >= 5.0:
+        return min(500, max(base, int(base * 5 / 3)))
+    return base
+
+
 class BackgroundRuleEngine(threading.Thread):
     def __init__(self, config_provider: Callable[[], dict],
                  on_action: Callable[[str, dict], None],
@@ -219,7 +232,7 @@ class BackgroundRuleEngine(threading.Thread):
         for rule in rules:
             rid = str(rule.get("id", ""))
             st = self._state(rid)
-            poll = int(rule.get("poll_ms", 0) or group.get("poll_ms", 150) or 150)
+            poll = effective_poll_ms(rule, group, st, now)
             if now < st.next_due:
                 results[rid] = st.last_res
                 continue

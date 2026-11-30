@@ -50,6 +50,7 @@ DEFAULTS_GROUP = {
     "window_process": "",
     "window_hwnd": 0,
     "grace_ms": 600,
+    "adaptive_poll": True,
     "on_none_present": [],
     "timeout_actions": [],
     "rules": [],

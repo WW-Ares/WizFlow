@@ -25,6 +25,125 @@ def center_window(win) -> None:
         pass
 
 
+class CleanToplevel(ctk.CTkToplevel):
+    """Toplevel with deterministic callback/image cleanup for repeated dialogs."""
+
+    def __init__(self, *args, **kwargs):
+        self._clean_jobs = set()
+        self._clean_destroyed = False
+        super().__init__(*args, **kwargs)
+
+    def after(self, ms, func=None, *args):
+        if func is None:
+            return super().after(ms)
+        job = None
+
+        def wrapped(*call_args):
+            self._clean_jobs.discard(job)
+            if not self._clean_destroyed:
+                return func(*call_args)
+
+        job = super().after(ms, wrapped, *args)
+        self._clean_jobs.add(job)
+        return job
+
+    def _release_widget_refs(self, widget) -> None:
+        try:
+            children = list(widget.winfo_children())
+        except Exception:
+            children = []
+        for child in children:
+            self._release_widget_refs(child)
+            try:
+                if child.cget("image"):
+                    child.configure(image=None)
+            except Exception:
+                pass
+            for attr in ("image", "_image", "_img_ref", "_photo", "_preview_img"):
+                if hasattr(child, attr):
+                    try:
+                        setattr(child, attr, None)
+                    except Exception:
+                        pass
+
+    def destroy(self):
+        if getattr(self, "_clean_destroyed", False):
+            return
+        self._clean_destroyed = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        for job in list(getattr(self, "_clean_jobs", ())):
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._clean_jobs.clear()
+        self._release_widget_refs(self)
+        try:
+            from customtkinter.windows.widgets.appearance_mode.appearance_mode_tracker import AppearanceModeTracker
+            from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+            owned = {self}
+            stack = [self]
+            while stack:
+                parent = stack.pop()
+                try:
+                    children = list(parent.winfo_children())
+                except Exception:
+                    children = []
+                for child in children:
+                    owned.add(child)
+                    stack.append(child)
+            self._clean_widgets = owned
+            AppearanceModeTracker.callback_list[:] = [
+                cb for cb in AppearanceModeTracker.callback_list
+                if getattr(cb, "__self__", None) not in owned
+            ]
+            for window, callbacks in list(ScalingTracker.window_widgets_dict.items()):
+                callbacks[:] = [
+                    cb for cb in callbacks
+                    if getattr(cb, "__self__", None) not in owned
+                ]
+                if window in owned or not callbacks:
+                    ScalingTracker.window_widgets_dict.pop(window, None)
+            for window in list(ScalingTracker.window_dpi_scaling_dict):
+                if window in owned:
+                    ScalingTracker.window_dpi_scaling_dict.pop(window, None)
+        except Exception:
+            pass
+        for attr in ("region_shot", "pil", "_photo", "_preview_img", "_tip",
+                     "on_save", "on_insert", "on_template_saved"):
+            if hasattr(self, attr):
+                try:
+                    setattr(self, attr, None)
+                except Exception:
+                    pass
+        try:
+            super().destroy()
+        finally:
+            # CustomTkinter 0.5.x leaves destroyed windows in this DPI cache.
+            try:
+                from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+                ScalingTracker.window_widgets_dict.pop(self, None)
+                ScalingTracker.window_dpi_scaling_dict.pop(self, None)
+            except Exception:
+                pass
+            for widget in getattr(self, "_clean_widgets", ()):
+                try:
+                    widget.children.clear()
+                except Exception:
+                    pass
+                try:
+                    widget._tclCommands = None
+                except Exception:
+                    pass
+                try:
+                    widget.master = None
+                except Exception:
+                    pass
+
+
 class Tooltip:
     """悬停提示：延迟显示在控件下方，离开/点击自动隐藏。"""
 

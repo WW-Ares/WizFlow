@@ -23,7 +23,7 @@ from .icon_crop_dialog import IconCropDialog
 from .point_picker import PointPicker
 from .area_select_dialog import AreaSelectDialog
 from .window_icon import apply_window_icon
-from .widgets import AutoScrollFrame, Card, Tooltip, center_window, entry, label
+from .widgets import AutoScrollFrame, Card, CleanToplevel, Tooltip, center_window, entry, label
 
 ACTION_TYPES = [
     ("click", "单击 / 双击 / 长按"),
@@ -523,7 +523,7 @@ class ActionDialog(ctk.CTkToplevel):
         center_window(self)
 
 
-class RuleDialog(ctk.CTkToplevel):
+class RuleDialog(CleanToplevel):
     def __init__(self, master, rule=None, links=None, region_shot=None, region=None,
                  default_name="规则", on_save=None, on_template_saved=None,
                  scope="background"):
@@ -669,6 +669,15 @@ class RuleDialog(ctk.CTkToplevel):
                     font=(theme.FONT, theme.fs(10)), checkbox_width=18, checkbox_height=18)
                 yield_cb.pack(anchor="w", padx=14, pady=(0, 6))
                 Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
+
+        label(grid, "缩放匹配", 9, theme.MUTED).grid(row=4, column=0, sticky="w", pady=(4, 2))
+        self.multiscale_var = tk.BooleanVar(value=bool(self.rule.get("multiscale", True)))
+        ms = ctk.CTkCheckBox(grid, text="允许图标尺寸变化（多尺度匹配）",
+                             variable=self.multiscale_var, font=(theme.FONT, theme.fs(9)))
+        ms.grid(row=4, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=(4, 2))
+        Tooltip(ms, "图标尺寸固定时取消勾选可明显降低 CPU；取消后只按原尺寸匹配")
+        label(grid, "大区域建议框选二级范围", 9, theme.MUTED).grid(
+            row=4, column=4, columnspan=2, sticky="w", padx=(18, 0), pady=(4, 2))
 
         icon_row = ctk.CTkFrame(top, fg_color="transparent")
         icon_row.pack(fill="x", padx=14, pady=(0, 6))
@@ -1030,6 +1039,7 @@ class RuleDialog(ctk.CTkToplevel):
         r["name"] = self.name_var.get().strip() or "规则"
         r["priority"] = int(float(self.priority_var.get() or 50))
         r["threshold"] = float(self.threshold_var.get())
+        r["multiscale"] = bool(self.multiscale_var.get())
         r["cooldown_ms"] = max(0, int(float(self.cooldown_var.get() or 0)))
         r["present_ms"] = max(0, int(float(self.present_ms_var.get() or 0)))
         r["absent_ms"] = max(0, int(float(self.absent_ms_var.get() or 0)))
@@ -1157,7 +1167,7 @@ class LinkDialog(ctk.CTkToplevel):
         center_window(self)
 
 
-class RulesEditorBase(ctk.CTkToplevel):
+class RulesEditorBase(CleanToplevel):
     def __init__(self, master, group, region_shot, region, on_save=None,
                  on_template_saved=None, mode="global", scheme_hint=""):
         super().__init__(master)
@@ -1233,6 +1243,14 @@ class RulesEditorBase(ctk.CTkToplevel):
             label(grid, "单步超时ms", 10, theme.MUTED).grid(row=1, column=10, sticky="w", padx=(10, 0))
             self.step_timeout_var = tk.StringVar(value=str(self.group.get("step_timeout_ms", 3000)))
             entry(grid, width=70, textvariable=self.step_timeout_var).grid(row=1, column=11, padx=6)
+
+        if self.mode == "background":
+            label(grid, "长期未命中", 10, theme.MUTED).grid(row=2, column=0, sticky="w", pady=4)
+            self.adaptive_var = tk.BooleanVar(value=bool(self.group.get("adaptive_poll", True)))
+            adaptive = ctk.CTkCheckBox(grid, text="自动降频（最高 500ms）", variable=self.adaptive_var,
+                                       font=(theme.FONT, theme.fs(9)))
+            adaptive.grid(row=2, column=1, columnspan=3, sticky="w", padx=6, pady=4)
+            Tooltip(adaptive, "持续未命中时逐步降低检测频率；图案命中后自动恢复原轮询速度")
 
         if self.mode == "node":
             policy = self.group.get("exec_policy") or exec_policy_from_group(self.group)
@@ -1371,6 +1389,7 @@ class RulesEditorBase(ctk.CTkToplevel):
             })
             return normalize_monitor_group(g, scope="node")
         g["grace_ms"] = max(0, int(float(self.grace_var.get() or 600)))
+        g["adaptive_poll"] = bool(self.adaptive_var.get())
         return normalize_monitor_group(g, scope="background")
 
     def _refresh_rules(self):

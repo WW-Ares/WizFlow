@@ -534,6 +534,12 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
         self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
         label(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
+        first_rule = (ev.get("rules") or [{}])[0] if isinstance(ev.get("rules"), list) else {}
+        ms_value = first_rule.get("multiscale", ev.get("multiscale", True))
+        self.multiscale_var = tk.BooleanVar(value=bool(ms_value))
+        ctk.CTkCheckBox(match_row, text="多尺度匹配", variable=self.multiscale_var,
+                        font=(theme.FONT, theme.fs(9))).pack(side="left", padx=(14, 0))
+        label(match_row, "尺寸固定时关闭可降 CPU", 9, theme.MUTED).pack(side="left", padx=(6, 0))
 
         section("运行设置")
         run_row = row()
@@ -1015,7 +1021,8 @@ class EventEditorDialog(ctk.CTkToplevel):
                 "rules": [{
                     "id": "r1", "name": name, "enabled": True,
                     "templates": [tpl], "template_rect": [], "roi": [],
-                    "threshold": round(thr, 3), "multiscale": True, "priority": 50,
+                    "threshold": round(thr, 3),
+                    "multiscale": bool(self.multiscale_var.get()), "priority": 50,
                     "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,
                     "fires_per_present": 1, "fires_per_absence": 1,
                     "miss_cooldown_ms": 0, "miss_actions": [],
