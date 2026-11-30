@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -123,42 +125,142 @@ class TemplateMatcher:
 
     _LOCAL_MARGIN = 16
     _FULL_SCAN_INTERVAL = 3.0
+    _MAX_TEMPLATES = 128
+    _MAX_SCALED = 1600
+    _MAX_PATH_KEYS = 512
+    _MAX_GRAY_FRAMES = 8
+    _MAX_RESULTS = 256
 
     def __init__(self) -> None:
-        self._cache: dict[str, tuple[float, np.ndarray]] = {}
-        self._scaled_cache: dict[tuple[str, float, float],
-                                 tuple[np.ndarray, float, bool]] = {}
+        self._cache: OrderedDict[str, tuple[float, np.ndarray]] = OrderedDict()
+        self._scaled_cache: OrderedDict[tuple[str, float, float],
+                                        tuple[np.ndarray, float, bool]] = OrderedDict()
         self._template_version: dict[str, float] = {}
+        self._resolved_paths: OrderedDict[str, str] = OrderedDict()
         self._lock = threading.Lock()
-        self._hits: dict[tuple[str, float], tuple[int, int, int, int, float]] = {}
-        self._last_hit_scale: dict[str, float] = {}
-        self._last_full_scan: dict[str, float] = {}
-        self._scale_cursor: dict[str, int] = {}
-        self._frame_shape: tuple[int, int] | None = None
+        self._hits: OrderedDict[tuple[str, float],
+                                tuple[int, int, int, int, float]] = OrderedDict()
+        self._last_hit_scale: OrderedDict[str, float] = OrderedDict()
+        self._last_full_scan: OrderedDict[str, float] = OrderedDict()
+        self._scale_cursor: OrderedDict[str, int] = OrderedDict()
+        self._hit_frame_shape: dict[str, tuple[int, int]] = {}
+        self._frame_base = None
+        self._gray_cache: OrderedDict[tuple[int, tuple[int, ...], tuple[int, ...]],
+                                      np.ndarray] = OrderedDict()
+        self._digest_cache: OrderedDict[tuple[int, tuple[int, ...], tuple[int, ...]],
+                                        bytes] = OrderedDict()
+        self._same_frame_results: OrderedDict[tuple, MatchResult] = OrderedDict()
+        self._hit_results: OrderedDict[tuple, MatchResult] = OrderedDict()
 
     def _template(self, path: str) -> np.ndarray | None:
         p = Path(path)
         if not p.exists():
             return None
         mtime = p.stat().st_mtime
-        key = str(p.resolve())
+        key = str(p) if p.is_absolute() else str(p.resolve())
+        stale = False
         with self._lock:
             hit = self._cache.get(key)
             if hit and hit[0] == mtime:
+                self._cache.move_to_end(key)
                 self._template_version[key] = mtime
                 return hit[1]
+            stale = hit is not None and hit[0] != mtime
         img = load_image(p)
         if img is None:
             return None
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         with self._lock:
+            if stale:
+                self._purge_template_locked(key)
             self._cache[key] = (mtime, gray)
+            self._cache.move_to_end(key)
             self._template_version[key] = mtime
+            while len(self._cache) > self._MAX_TEMPLATES:
+                old_key, _ = self._cache.popitem(last=False)
+                self._purge_template_locked(old_key)
         return gray
+
+    def _purge_template_locked(self, key: str) -> None:
+        for cache_key in [k for k in self._scaled_cache if k[0] == key]:
+            self._scaled_cache.pop(cache_key, None)
+        for hit_key in [k for k in self._hits if k[0] == key]:
+            self._hits.pop(hit_key, None)
+        self._last_hit_scale.pop(key, None)
+        self._last_full_scan.pop(key, None)
+        self._scale_cursor.pop(key, None)
+        self._hit_frame_shape.pop(key, None)
+
+    def _resolve_path(self, path: str | Path) -> str:
+        raw = str(path or "")
+        with self._lock:
+            hit = self._resolved_paths.get(raw)
+            if hit is not None:
+                self._resolved_paths.move_to_end(raw)
+                return hit
+        resolved = str(Path(raw).resolve())
+        with self._lock:
+            self._resolved_paths[raw] = resolved
+            self._resolved_paths.move_to_end(raw)
+            while len(self._resolved_paths) > self._MAX_PATH_KEYS:
+                self._resolved_paths.popitem(last=False)
+        return resolved
 
     @staticmethod
     def _scale_key(scale: float) -> float:
         return round(float(scale), 3)
+
+    @staticmethod
+    def _frame_base_of(frame: np.ndarray):
+        base = frame
+        while isinstance(getattr(base, "base", None), np.ndarray):
+            base = base.base
+        return base
+
+    @staticmethod
+    def _array_token(frame: np.ndarray) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+        ptr = int(frame.__array_interface__["data"][0])
+        return ptr, tuple(frame.shape), tuple(frame.strides)
+
+    def _sync_frame_base(self, base) -> None:
+        if base is self._frame_base:
+            return
+        self._frame_base = base
+        self._gray_cache.clear()
+        self._digest_cache.clear()
+        self._same_frame_results.clear()
+
+    def _gray_for(self, frame_bgr: np.ndarray) -> np.ndarray:
+        token = self._array_token(frame_bgr)
+        with self._lock:
+            hit = self._gray_cache.get(token)
+            if hit is not None:
+                self._gray_cache.move_to_end(token)
+                return hit
+        gray = frame_bgr if frame_bgr.ndim == 2 else cv2.cvtColor(
+            frame_bgr, cv2.COLOR_BGR2GRAY)
+        with self._lock:
+            self._gray_cache[token] = gray
+            self._gray_cache.move_to_end(token)
+            while len(self._gray_cache) > self._MAX_GRAY_FRAMES:
+                self._gray_cache.popitem(last=False)
+        return gray
+
+    def _digest_for(self, gray: np.ndarray) -> bytes:
+        token = self._array_token(gray)
+        with self._lock:
+            hit = self._digest_cache.get(token)
+            if hit is not None:
+                self._digest_cache.move_to_end(token)
+                return hit
+        contiguous = gray if gray.flags.c_contiguous else np.ascontiguousarray(gray)
+        digest = hashlib.blake2b(contiguous, digest_size=16).digest()
+        with self._lock:
+            self._digest_cache[token] = digest
+            self._digest_cache.move_to_end(token)
+            while len(self._digest_cache) > self._MAX_GRAY_FRAMES:
+                self._digest_cache.popitem(last=False)
+        return digest
 
     def _scaled_template(self, tpl: np.ndarray, key: str, scale: float,
                          frame_w: int, frame_h: int
@@ -166,11 +268,14 @@ class TemplateMatcher:
         sc = self._scale_key(scale)
         with self._lock:
             version = self._template_version.get(key, 0.0)
-            cached = self._scaled_cache.get((key, version, sc))
+            cache_key = (key, version, sc)
+            cached = self._scaled_cache.get(cache_key)
         if cached is not None:
             cur, _std, flat = cached
             if cur.shape[0] > frame_h or cur.shape[1] > frame_w:
                 return None
+            with self._lock:
+                self._scaled_cache.move_to_end(cache_key)
             return cached
         if sc == 1.0:
             cur = tpl
@@ -185,7 +290,10 @@ class TemplateMatcher:
         std = float(cur.std())
         result = (cur, std, std < 1e-3)
         with self._lock:
-            self._scaled_cache[(key, version, sc)] = result
+            self._scaled_cache[cache_key] = result
+            self._scaled_cache.move_to_end(cache_key)
+            while len(self._scaled_cache) > self._MAX_SCALED:
+                self._scaled_cache.popitem(last=False)
         return result
 
     def _match_region(self, gray: np.ndarray, tpl: np.ndarray, key: str,
@@ -216,8 +324,15 @@ class TemplateMatcher:
     def _remember_hit(self, key: str, hit: MatchResult) -> None:
         with self._lock:
             sc = self._scale_key(hit.scale)
-            self._hits[(key, sc)] = (hit.x, hit.y, hit.w, hit.h, hit.score)
+            hit_key = (key, sc)
+            self._hits[hit_key] = (hit.x, hit.y, hit.w, hit.h, hit.score)
+            self._hits.move_to_end(hit_key)
             self._last_hit_scale[key] = sc
+            self._last_hit_scale.move_to_end(key)
+            while len(self._hits) > self._MAX_SCALED:
+                self._hits.popitem(last=False)
+            while len(self._last_hit_scale) > self._MAX_TEMPLATES:
+                self._last_hit_scale.popitem(last=False)
 
     def _local_recheck(self, gray: np.ndarray, tpl: np.ndarray, key: str,
                        threshold: float, multiscale: bool) -> MatchResult | None:
@@ -241,13 +356,23 @@ class TemplateMatcher:
             return found
         return None
 
+    @staticmethod
+    def _result_copy(result: MatchResult) -> MatchResult:
+        return MatchResult(result.score, result.x, result.y,
+                           result.w, result.h, result.scale)
+
     def find(self, frame_bgr: np.ndarray, template_path: str,
              threshold: float = 0.85, multiscale: bool = True,
              scale_range=(0.55, 1.45), scale_step: float = 0.1) -> MatchResult:
-        tpl = self._template(template_path)
-        if tpl is None or frame_bgr is None or frame_bgr.size == 0:
+        if frame_bgr is None or frame_bgr.size == 0:
             return MatchResult()
-        gray = frame_bgr if frame_bgr.ndim == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        base = self._frame_base_of(frame_bgr)
+        self._sync_frame_base(base)
+        key = self._resolve_path(template_path)
+        tpl = self._template(key)
+        if tpl is None:
+            return MatchResult()
+        gray = self._gray_for(frame_bgr)
         gh, gw = gray.shape[:2]
         th, tw = tpl.shape[:2]
         if th < 4 or tw < 4 or th > gh or tw > gw:
@@ -255,17 +380,51 @@ class TemplateMatcher:
 
         shape = (gh, gw)
         with self._lock:
-            if self._frame_shape != shape:
-                self._frame_shape = shape
+            previous_shape = self._hit_frame_shape.get(key)
+            if previous_shape is not None and previous_shape != shape:
                 self._hits.clear()
                 self._last_hit_scale.clear()
                 self._last_full_scan.clear()
                 self._scale_cursor.clear()
+            self._hit_frame_shape[key] = shape
 
-        key = str(Path(template_path).resolve())
+        criteria = (key, self._template_version.get(key, 0.0), round(float(threshold), 6),
+                    bool(multiscale), tuple(scale_range), float(scale_step))
+        frame_token = self._array_token(gray)
+        same_key = (frame_token, criteria)
+        with self._lock:
+            same = self._same_frame_results.get(same_key)
+            if same is not None:
+                self._same_frame_results.move_to_end(same_key)
+                return self._result_copy(same)
+
+        if self._hit_results:
+            digest = self._digest_for(gray)
+            history_key = (digest, shape, criteria)
+            with self._lock:
+                hit = self._hit_results.get(history_key)
+                if hit is not None:
+                    self._hit_results.move_to_end(history_key)
+                    return self._result_copy(hit)
+
+        def finish(result: MatchResult) -> MatchResult:
+            digest = self._digest_for(gray) if result.score >= threshold else None
+            with self._lock:
+                self._same_frame_results[same_key] = self._result_copy(result)
+                self._same_frame_results.move_to_end(same_key)
+                while len(self._same_frame_results) > self._MAX_RESULTS:
+                    self._same_frame_results.popitem(last=False)
+                if digest is not None:
+                    history_key = (digest, shape, criteria)
+                    self._hit_results[history_key] = self._result_copy(result)
+                    self._hit_results.move_to_end(history_key)
+                    while len(self._hit_results) > self._MAX_RESULTS:
+                        self._hit_results.popitem(last=False)
+            return result
+
         local = self._local_recheck(gray, tpl, key, threshold, multiscale)
         if local is not None:
-            return local
+            return finish(local)
 
         scales = [1.0]
         if multiscale:
@@ -305,7 +464,7 @@ class TemplateMatcher:
                 break
         if best.score >= threshold:
             self._remember_hit(key, best)
-        return best
+        return finish(best)
 
 
 def offset_rect(rect, dx: int, dy: int):

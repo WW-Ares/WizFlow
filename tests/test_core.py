@@ -374,7 +374,7 @@ def test_template_matcher_synthetic_parity():
         matcher = TemplateMatcher()
         new = None
         for _tick in range(11):
-            new = matcher.find(frame, str(tpl_path), 0.98, True)
+            new = matcher.find(frame.copy(), str(tpl_path), 0.98, True)
             if new.score >= 0.98:
                 break
         assert new is not None and new.score >= 0.98, (scale, old, new)
@@ -441,7 +441,7 @@ def test_template_matcher_local_recheck_fast_path():
         cv2.matchTemplate = original
 
     assert second.score >= 0.85 and abs(second.x - 140) <= 2, second
-    assert regions == [(92, 112)], regions
+    assert regions == [], regions
 
     moved = _place_pattern(np.full((260, 380, 3), (11, 17, 23), np.uint8), tpl, 150, 90)
     calls = []
@@ -457,7 +457,63 @@ def test_template_matcher_local_recheck_fast_path():
     assert third.score >= 0.85 and abs(third.x - 150) <= 2, third
     assert calls == [(92, 112)], calls
     assert matcher._hits[(key, 1.0)][0] == third.x
-    return "local recheck used 92x112 window, updated memory and returned global coordinates"
+    return "same-frame hit reused; moved frame used 92x112 local window"
+
+
+def test_template_matcher_frame_caches_and_budget():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_frame_cache_"))
+    tpl1 = _synthetic_pattern()
+    tpl2 = cv2.flip(tpl1, 1)
+    p1 = tmp / "one.png"
+    p2 = tmp / "two.png"
+    save_png(tpl1, p1)
+    save_png(tpl2, p2)
+    frame = np.full((280, 460, 3), (11, 17, 23), np.uint8)
+    frame[60:120, 80:160] = tpl1
+    frame[160:220, 260:340] = tpl2
+    matcher = TemplateMatcher()
+    assert matcher._template(str(p1.resolve())) is not None
+    assert matcher._template(str(p2.resolve())) is not None
+
+    original_match = cv2.matchTemplate
+    original_cvt = cv2.cvtColor
+    matches = []
+    grays = []
+    def count_match(*args, **kwargs):
+        matches.append(1)
+        return original_match(*args, **kwargs)
+    def count_cvt(*args, **kwargs):
+        if args and len(args) > 1 and args[1] == cv2.COLOR_BGR2GRAY:
+            grays.append(1)
+        return original_cvt(*args, **kwargs)
+    cv2.matchTemplate = count_match
+    cv2.cvtColor = count_cvt
+    try:
+        first = matcher.find(frame, str(p1), 0.9, True)
+        second = matcher.find(frame, str(p2), 0.9, True)
+        assert first.score >= 0.9 and second.score >= 0.9, (first, second)
+        assert len(grays) == 1, "same frame converted to gray %d times" % len(grays)
+
+        matches.clear()
+        again = matcher.find(frame, str(p1), 0.9, True)
+        assert again.score >= 0.9 and matches == [], matches
+
+        matches.clear(); grays.clear()
+        same_pixels = matcher.find(frame.copy(), str(p1), 0.9, True)
+        assert same_pixels.score >= 0.9 and matches == [], (same_pixels, matches)
+
+        matches.clear()
+        changed = frame.copy(); changed[210, 440] = (255, 255, 255)
+        matcher.find(changed, str(p1), 0.9, True)
+        assert len(matches) >= 1
+    finally:
+        cv2.matchTemplate = original_match
+        cv2.cvtColor = original_cvt
+
+    for i in range(600):
+        matcher._resolve_path("missing/template_%d.png" % i)
+    assert len(matcher._resolved_paths) <= matcher._MAX_PATH_KEYS
+    return "gray sharing, same-frame dedup, stable-hit reuse and path LRU ok"
 
 
 def test_template_matcher_scale_memory_and_cooldown():
@@ -483,28 +539,28 @@ def test_template_matcher_scale_memory_and_cooldown():
         matcher = TemplateMatcher()
         first = None
         for _tick in range(11):
-            first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
+            first = matcher.find(hit_frame.copy(), str(tpl_path), 0.98, True)
             if first.score >= 0.98:
                 break
         assert first is not None and first.score >= 0.98 and abs(first.scale - 0.85) <= 0.001, first
 
         calls.clear()
-        miss = matcher.find(blank, str(tpl_path), 0.98, True)
+        miss = matcher.find(blank.copy(), str(tpl_path), 0.98, True)
         assert miss.score < 0.98
         assert len(calls) == 2, "expected local + remembered-scale checks, got %d" % len(calls)
 
         now[0] = 102.9
         calls.clear()
-        matcher.find(blank, str(tpl_path), 0.98, True)
+        matcher.find(blank.copy(), str(tpl_path), 0.98, True)
         assert len(calls) == 2, "full scan ran before 3 seconds: %d calls" % len(calls)
 
         now[0] = 103.1
         calls.clear()
-        matcher.find(blank, str(tpl_path), 0.98, True)
+        matcher.find(blank.copy(), str(tpl_path), 0.98, True)
         assert len(calls) >= 11, "full scan did not run after 3 seconds: %d calls" % len(calls)
 
         calls.clear()
-        TemplateMatcher().find(blank, str(tpl_path), 0.98, True)
+        TemplateMatcher().find(blank.copy(), str(tpl_path), 0.98, True)
         assert len(calls) == 2, "never-hit template should use 1.0 + one rotating scale: %d calls" % len(calls)
 
         calls.clear()
@@ -545,7 +601,7 @@ def test_template_matcher_never_hit_round_robin_scales():
             hit_tick = None
             for tick in range(1, 12):
                 calls.clear()
-                result = matcher.find(frame, str(tpl_path), 0.98, True)
+                result = matcher.find(frame.copy(), str(tpl_path), 0.98, True)
                 if result.score >= 0.98:
                     hit_tick = tick
                     assert abs(result.scale - scale) <= 0.001, (scale, tick, result)
@@ -555,7 +611,7 @@ def test_template_matcher_never_hit_round_robin_scales():
         matcher = TemplateMatcher()
         for _ in range(5):
             calls.clear()
-            miss = matcher.find(background, str(tpl_path), 0.98, True)
+            miss = matcher.find(background.copy(), str(tpl_path), 0.98, True)
             assert miss.score < 0.98
             assert len(calls) == 2, "never-hit tick used %d match calls" % len(calls)
     finally:
@@ -575,7 +631,7 @@ def test_template_matcher_caches_scaled_template():
     matcher = TemplateMatcher()
     first = None
     for _tick in range(11):
-        first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
+        first = matcher.find(hit_frame.copy(), str(tpl_path), 0.98, True)
         if first.score >= 0.98:
             break
     assert first is not None and first.score >= 0.98, first
@@ -1433,6 +1489,7 @@ def main():
              test_template_matcher_scale_priority_and_early_exit,
              test_template_matcher_local_recheck_fast_path,
              test_template_matcher_local_recheck_fallback,
+             test_template_matcher_frame_caches_and_budget,
              test_template_matcher_never_hit_round_robin_scales,
              test_template_matcher_caches_scaled_template,
              test_template_matcher_scale_memory_and_cooldown,
