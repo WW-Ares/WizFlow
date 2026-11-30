@@ -194,7 +194,7 @@ class TemplateMatcher:
         cached = self._scaled_template(tpl, key, scale, gw, gh)
         if cached is None:
             return None
-        cur, std, flat = cached
+        cur, _std, flat = cached
         if cur.shape[0] > gh or cur.shape[1] > gw:
             return None
         if flat:
@@ -236,6 +236,7 @@ class TemplateMatcher:
         found = self._match_region(gray[y0:y1, x0:x1], tpl, key,
                                    float(scale), x0, y0)
         if found is not None and found.score >= threshold:
+            self._remember_hit(key, found)
             return found
         return None
 

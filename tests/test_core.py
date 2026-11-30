@@ -435,7 +435,22 @@ def test_template_matcher_local_recheck_fast_path():
 
     assert second.score >= 0.85 and abs(second.x - 140) <= 2, second
     assert regions == [(92, 112)], regions
-    return "local recheck used 92x112 window and returned global coordinates"
+
+    moved = _place_pattern(np.full((260, 380, 3), (11, 17, 23), np.uint8), tpl, 150, 90)
+    calls = []
+    def counted_move(image, template, *args, **kwargs):
+        calls.append(tuple(image.shape[:2]))
+        return original(image, template, *args, **kwargs)
+    cv2.matchTemplate = counted_move
+    try:
+        third = matcher.find(moved, str(tpl_path), 0.85, True)
+    finally:
+        cv2.matchTemplate = original
+    key = str(tpl_path.resolve())
+    assert third.score >= 0.85 and abs(third.x - 150) <= 2, third
+    assert calls == [(92, 112)], calls
+    assert matcher._hits[(key, 1.0)][0] == third.x
+    return "local recheck used 92x112 window, updated memory and returned global coordinates"
 
 
 def test_template_matcher_scale_memory_and_cooldown():
