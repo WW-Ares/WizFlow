@@ -370,7 +370,14 @@ def test_template_matcher_synthetic_parity():
                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
         frame = _place_pattern(np.full((300, 400, 3), (11, 17, 23), np.uint8),
                                scaled, 150, 100)
-        old, new = _assert_matcher_parity(frame, tpl_path, tpl, threshold=0.98)
+        old = _legacy_find(frame, tpl, 0.98)
+        matcher = TemplateMatcher()
+        new = None
+        for _tick in range(11):
+            new = matcher.find(frame, str(tpl_path), 0.98, True)
+            if new.score >= 0.98:
+                break
+        assert new is not None and new.score >= 0.98, (scale, old, new)
         assert abs(new.x - 150) <= 2 and abs(new.y - 100) <= 2, (scale, old, new)
         assert abs(new.scale - scale) <= 0.051, (scale, old, new)
 
@@ -474,8 +481,12 @@ def test_template_matcher_scale_memory_and_cooldown():
     screen.time.monotonic = lambda: now[0]
     try:
         matcher = TemplateMatcher()
-        first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
-        assert first.score >= 0.98 and abs(first.scale - 0.85) <= 0.001, first
+        first = None
+        for _tick in range(11):
+            first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
+            if first.score >= 0.98:
+                break
+        assert first is not None and first.score >= 0.98 and abs(first.scale - 0.85) <= 0.001, first
 
         calls.clear()
         miss = matcher.find(blank, str(tpl_path), 0.98, True)
@@ -494,16 +505,62 @@ def test_template_matcher_scale_memory_and_cooldown():
 
         calls.clear()
         TemplateMatcher().find(blank, str(tpl_path), 0.98, True)
-        assert len(calls) == 11, "never-hit template skipped full scan: %d calls" % len(calls)
+        assert len(calls) == 2, "never-hit template should use 1.0 + one rotating scale: %d calls" % len(calls)
 
         calls.clear()
         changed_shape = np.full((300, 400, 3), (11, 17, 23), np.uint8)
         matcher.find(changed_shape, str(tpl_path), 0.98, True)
-        assert len(calls) == 11, "frame-size change did not clear memory: %d calls" % len(calls)
+        assert len(calls) == 2, "frame-size change did not clear memory: %d calls" % len(calls)
     finally:
         cv2.matchTemplate = original
         screen.time.monotonic = original_clock
     return "remembered scale, 3s full-scan cap, never-hit and frame-reset ok"
+
+
+def test_template_matcher_never_hit_round_robin_scales():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_round_robin_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    background = np.full((280, 460, 3), (11, 17, 23), np.uint8)
+
+    original = cv2.matchTemplate
+    calls = []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    cv2.matchTemplate = counted
+    try:
+        exact = _place_pattern(background, tpl, 150, 100)
+        calls.clear()
+        first = TemplateMatcher().find(exact, str(tpl_path), 0.98, True)
+        assert first.score >= 0.98 and abs(first.scale - 1.0) <= 0.001, first
+        assert len(calls) == 1, "1.0 target should stop after the first scale: %d" % len(calls)
+
+        for scale in (0.85, 1.15):
+            scaled = cv2.resize(tpl, None, fx=scale, fy=scale,
+                                interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+            frame = _place_pattern(background, scaled, 150, 100)
+            matcher = TemplateMatcher()
+            hit_tick = None
+            for tick in range(1, 12):
+                calls.clear()
+                result = matcher.find(frame, str(tpl_path), 0.98, True)
+                if result.score >= 0.98:
+                    hit_tick = tick
+                    assert abs(result.scale - scale) <= 0.001, (scale, tick, result)
+                    break
+            assert hit_tick is not None and hit_tick <= 11, (scale, hit_tick)
+
+        matcher = TemplateMatcher()
+        for _ in range(5):
+            calls.clear()
+            miss = matcher.find(background, str(tpl_path), 0.98, True)
+            assert miss.score < 0.98
+            assert len(calls) == 2, "never-hit tick used %d match calls" % len(calls)
+    finally:
+        cv2.matchTemplate = original
+    return "1.0 first tick, 0.85/1.15 within 11 ticks, miss=2 calls/tick"
 
 
 def test_template_matcher_caches_scaled_template():
@@ -516,8 +573,12 @@ def test_template_matcher_caches_scaled_template():
                                scaled, 150, 100)
     blank = np.full((280, 460, 3), (11, 17, 23), np.uint8)
     matcher = TemplateMatcher()
-    first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
-    assert first.score >= 0.98, first
+    first = None
+    for _tick in range(11):
+        first = matcher.find(hit_frame, str(tpl_path), 0.98, True)
+        if first.score >= 0.98:
+            break
+    assert first is not None and first.score >= 0.98, first
 
     original_resize = cv2.resize
     original_clock = screen.time.monotonic
@@ -1372,6 +1433,7 @@ def main():
              test_template_matcher_scale_priority_and_early_exit,
              test_template_matcher_local_recheck_fast_path,
              test_template_matcher_local_recheck_fallback,
+             test_template_matcher_never_hit_round_robin_scales,
              test_template_matcher_caches_scaled_template,
              test_template_matcher_scale_memory_and_cooldown,
              test_preview_conversion,

@@ -133,6 +133,7 @@ class TemplateMatcher:
         self._hits: dict[tuple[str, float], tuple[int, int, int, int, float]] = {}
         self._last_hit_scale: dict[str, float] = {}
         self._last_full_scan: dict[str, float] = {}
+        self._scale_cursor: dict[str, int] = {}
         self._frame_shape: tuple[int, int] | None = None
 
     def _template(self, path: str) -> np.ndarray | None:
@@ -259,6 +260,7 @@ class TemplateMatcher:
                 self._hits.clear()
                 self._last_hit_scale.clear()
                 self._last_full_scan.clear()
+                self._scale_cursor.clear()
 
         key = str(Path(template_path).resolve())
         local = self._local_recheck(gray, tpl, key, threshold, multiscale)
@@ -271,12 +273,22 @@ class TemplateMatcher:
             with self._lock:
                 remembered = self._last_hit_scale.get(key)
                 last_full = self._last_full_scan.get(key)
-            if (remembered is None or last_full is None
-                    or now - last_full >= self._FULL_SCAN_INTERVAL):
-                lo, hi = scale_range
-                n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
-                candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
-                scales = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
+            lo, hi = scale_range
+            n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
+            candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
+            ordered = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
+            if remembered is None:
+                # 从未命中过：1.0 每轮都查，其余档位轮转覆盖，避免每轮都做完整扫描。
+                others = [s for s in ordered if s != 1.0]
+                with self._lock:
+                    index = self._scale_cursor.get(key, 0)
+                    if others:
+                        index %= len(others)
+                        self._scale_cursor[key] = index + 1
+                    self._last_full_scan[key] = now
+                scales = [1.0] + ([others[index]] if others else [])
+            elif last_full is None or now - last_full >= self._FULL_SCAN_INTERVAL:
+                scales = ordered
                 with self._lock:
                     self._last_full_scan[key] = now
             else:
