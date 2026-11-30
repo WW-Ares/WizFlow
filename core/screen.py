@@ -160,7 +160,8 @@ class TemplateMatcher:
         if multiscale:
             lo, hi = scale_range
             n = max(1, int(round((hi - lo) / max(0.01, scale_step))))
-            scales = sorted({round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0})
+            candidates = {round(lo + i * scale_step, 3) for i in range(n + 1)} | {1.0}
+            scales = sorted(candidates, key=lambda s: (abs(s - 1.0), s))
 
         for sc in scales:
             if sc == 1.0:
@@ -186,7 +187,7 @@ class TemplateMatcher:
             if mx > best.score:
                 best = MatchResult(float(mx), int(maxloc[0]), int(maxloc[1]),
                                    int(cur.shape[1]), int(cur.shape[0]), float(sc))
-            if best.score >= 0.995:
+            if best.score >= threshold or best.score >= 0.995:
                 break
         return best
 

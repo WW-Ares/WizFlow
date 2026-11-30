@@ -92,17 +92,18 @@ def _place_pattern(frame, tpl, x, y):
     return out
 
 
-def _assert_matcher_parity(frame, tpl_path, tpl, expect_hit=True, score_range=None):
-    old = _legacy_find(frame, tpl)
-    new = TemplateMatcher().find(frame, str(tpl_path), 0.85, True)
-    assert (old.score >= 0.85) == (new.score >= 0.85), (old, new)
+def _assert_matcher_parity(frame, tpl_path, tpl, expect_hit=True, score_range=None,
+                           threshold=0.85):
+    old = _legacy_find(frame, tpl, threshold)
+    new = TemplateMatcher().find(frame, str(tpl_path), threshold, True)
+    assert (old.score >= threshold) == (new.score >= threshold), (old, new)
     if expect_hit:
-        assert old.score >= 0.85 and new.score >= 0.85, (old, new)
+        assert old.score >= threshold and new.score >= threshold, (old, new)
         assert abs(old.x - new.x) <= 2 and abs(old.y - new.y) <= 2, (old, new)
         if score_range is not None:
             assert score_range[0] <= new.score <= score_range[1], new
     else:
-        assert old.score < 0.85 and new.score < 0.85, (old, new)
+        assert old.score < threshold and new.score < threshold, (old, new)
     return old, new
 
 
@@ -369,7 +370,7 @@ def test_template_matcher_synthetic_parity():
                             interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
         frame = _place_pattern(np.full((300, 400, 3), (11, 17, 23), np.uint8),
                                scaled, 150, 100)
-        old, new = _assert_matcher_parity(frame, tpl_path, tpl)
+        old, new = _assert_matcher_parity(frame, tpl_path, tpl, threshold=0.98)
         assert abs(new.x - 150) <= 2 and abs(new.y - 100) <= 2, (scale, old, new)
         assert abs(new.scale - scale) <= 0.051, (scale, old, new)
 
@@ -385,6 +386,30 @@ def test_template_matcher_synthetic_parity():
     gone = matcher.find(background, str(tpl_path), 0.85, True)
     assert gone.score < 0.85, gone
     return "exact/distorted/0.85/1.15/miss/move50/disappear parity ok"
+
+
+def test_template_matcher_scale_priority_and_early_exit():
+    tmp = Path(tempfile.mkdtemp(prefix="kmg_matcher_order_"))
+    tpl = _synthetic_pattern()
+    tpl_path = tmp / "pattern.png"
+    save_png(tpl, tpl_path)
+    frame = _place_pattern(np.full((260, 380, 3), (11, 17, 23), np.uint8), tpl, 140, 90)
+    frame = cv2.GaussianBlur(frame, (3, 3), 0.8)
+
+    original = cv2.matchTemplate
+    calls = []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    cv2.matchTemplate = counted
+    try:
+        result = TemplateMatcher().find(frame, str(tpl_path), 0.90, True)
+    finally:
+        cv2.matchTemplate = original
+
+    assert 0.90 <= result.score <= 0.97, result
+    assert len(calls) == 1, "expected 1.0 first and threshold exit, got %d match calls" % len(calls)
+    return "1.0 first + threshold early exit: 1 matchTemplate call"
 
 
 def test_template_matcher_local_recheck_fallback():
@@ -1219,6 +1244,7 @@ def main():
              test_monitor_key_action, test_hotkey_parse,
              test_recorder_events, test_monitor_run_script_sync, test_keepalive_integrated,
              test_crop_match, test_template_matcher_synthetic_parity,
+             test_template_matcher_scale_priority_and_early_exit,
              test_template_matcher_local_recheck_fallback,
              test_preview_conversion,
              test_event_describe, test_wait_and_script_node, test_parsec_bundle,
