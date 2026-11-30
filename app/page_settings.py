@@ -215,21 +215,8 @@ class SettingsPageMixin:
         left = ctk.CTkFrame(body, fg_color="transparent")
         left.grid(row=0, column=0, sticky="nsew", padx=(6, 14), pady=2)
 
-        hero = ctk.CTkFrame(left, fg_color="transparent")
-        hero.pack(fill="x", anchor="w")
-        try:
-            logo = Image.open(ROOT / "assets" / "logo_header.png").convert("RGBA")
-            logo = logo.resize((46, 46), Image.LANCZOS)
-            logo_img = ctk.CTkImage(light_image=logo, dark_image=logo, size=(46, 46))
-            logo_label = ctk.CTkLabel(hero, text="", image=logo_img, width=50, height=50)
-            logo_label.image = logo_img
-            self._settings_about_logo = logo_img
-            logo_label.pack(side="left", padx=(0, 10))
-        except Exception:
-            pass
-
-        hero_text = ctk.CTkFrame(hero, fg_color="transparent")
-        hero_text.pack(side="left", fill="x", expand=True)
+        hero_text = ctk.CTkFrame(left, fg_color="transparent")
+        hero_text.pack(fill="x", anchor="w")
         ctk.CTkLabel(hero_text, text="WizFlow",
                      font=(theme.FONT, theme.fs(18), "bold"),
                      text_color=theme.TEXT).pack(anchor="w")
