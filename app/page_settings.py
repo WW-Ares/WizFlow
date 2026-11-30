@@ -8,7 +8,7 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-from config import CONFIG_FILE, ICONS_DIR, LOGS_DIR, ROOT
+from config import APP_VERSION, CONFIG_FILE, ICONS_DIR, LOGS_DIR, ROOT
 from core.hotkeys import hotkey_conflicts, normalize_hotkey
 from . import theme
 from .widgets import Card, KeyCaptureEntry, Tooltip, label, native_label
@@ -208,20 +208,84 @@ class SettingsPageMixin:
         about.grid(row=2, column=0, sticky="nsew", pady=(2, 0))
         body = ctk.CTkFrame(about.body, fg_color="transparent")
         body.pack(fill="both", expand=True)
-        texts = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=8)
-        texts.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=4)
-        native_label(texts, "WizFlow 是面向 Windows 的工作流自动化工具：键鼠录制回放、图片识别、区域监控、脚本编排与虚拟屏保活。",
-              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
-            anchor="w", padx=10, pady=(6, 0))
-        native_label(texts, "适合办公重复录入、表单登记、批量修改与界面巡检，也可用于游戏自动化；建议以管理员身份运行。",
-              9, theme.MUTED, bg=theme.BG2, anchor="w", justify="left", wraplength=740).pack(
-            anchor="w", padx=10, pady=(2, 0))
-        native_label(texts, "项目地址：https://github.com/WW-Ares/WizFlow    开源协议：GPL-2.0",
-              9, theme.MUTED, bg=theme.BG2, anchor="w").pack(anchor="w", padx=10, pady=(2, 6))
-        btns = ctk.CTkFrame(body, fg_color="transparent")
-        btns.pack(side="right", padx=(10, 0))
-        self._btn(btns, "打开项目主页", self._open_project, width=118,
-                  color=theme.ACCENT, text_color="#04121f").pack(pady=(0, 6))
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, minsize=220)
+        body.grid_rowconfigure(0, weight=1)
+
+        left = ctk.CTkFrame(body, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(6, 14), pady=2)
+
+        hero = ctk.CTkFrame(left, fg_color="transparent")
+        hero.pack(fill="x", anchor="w")
+        try:
+            logo = Image.open(ROOT / "assets" / "logo_header.png").convert("RGBA")
+            logo = logo.resize((46, 46), Image.LANCZOS)
+            logo_img = ctk.CTkImage(light_image=logo, dark_image=logo, size=(46, 46))
+            logo_label = ctk.CTkLabel(hero, text="", image=logo_img, width=50, height=50)
+            logo_label.image = logo_img
+            self._settings_about_logo = logo_img
+            logo_label.pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+
+        hero_text = ctk.CTkFrame(hero, fg_color="transparent")
+        hero_text.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(hero_text, text="WizFlow",
+                     font=(theme.FONT, theme.fs(18), "bold"),
+                     text_color=theme.TEXT).pack(anchor="w")
+        native_label(hero_text, "把重复的 Windows 操作，变成可回放的自动化流程。",
+                     9, theme.ACCENT, anchor="w", justify="left",
+                     wraplength=640).pack(anchor="w", pady=(1, 0))
+
+        native_label(
+            left,
+            "WizFlow 是一款本地运行的 Windows 工作流自动化工具。通过键鼠录制回放、"
+            "图像识别与区域监控，把表单录入、状态巡检、批量操作和固定点击流程串成"
+            "可重复执行的脚本；脚本、图标和配置均保存在本机。",
+            9, theme.TEXT, anchor="w", justify="left", wraplength=720,
+        ).pack(anchor="w", pady=(8, 3))
+
+        tags = ctk.CTkFrame(left, fg_color="transparent")
+        tags.pack(anchor="w", fill="x", pady=(3, 2))
+        for i, text in enumerate(("键鼠录制", "图像识别", "区域监控",
+                                  "脚本编排", "本地运行", "虚拟屏保活")):
+            ctk.CTkLabel(
+                tags, text=text, height=23, corner_radius=11,
+                fg_color=theme.CARD2, text_color=theme.TEXT,
+                font=(theme.FONT, theme.fs(8)), padx=9,
+            ).grid(row=0, column=i, sticky="w", padx=(0, 5), pady=2)
+
+        native_label(left, "适合：办公录入 · 界面巡检 · 游戏日常 · 固定流程演示",
+                     8, theme.MUTED, anchor="w").pack(anchor="w", pady=(3, 0))
+
+        info = ctk.CTkFrame(body, fg_color=theme.BG2, corner_radius=10, width=220)
+        info.grid(row=0, column=1, sticky="nsew", padx=(0, 6), pady=2)
+        info.grid_columnconfigure(0, weight=1)
+        info_rows = (
+            "版本　　v%s" % APP_VERSION,
+            "技术栈　Python + CustomTkinter",
+            "运行方式　本地离线",
+        )
+        for row, text in enumerate(info_rows):
+            ctk.CTkLabel(info, text=text, font=(theme.FONT, theme.fs(8)),
+                         text_color=theme.MUTED).grid(row=row, column=0, sticky="w",
+                                                     padx=12, pady=(7 if row == 0 else 2, 1))
+        ctk.CTkButton(info, text="开源协议　GPL-2.0", height=22, fg_color="transparent",
+                      hover_color=theme.CARD2, text_color=theme.MUTED, anchor="w",
+                      font=(theme.FONT, theme.fs(8)),
+                      command=self._open_license).grid(
+            row=3, column=0, sticky="ew", padx=6, pady=(1, 1))
+        ctk.CTkButton(info, text="项目主页", height=28, fg_color=theme.ACCENT,
+                      hover_color=theme.ACCENT2, text_color="#04121f",
+                      font=(theme.FONT, theme.fs(9), "bold"),
+                      command=self._open_project).grid(
+            row=4, column=0, sticky="ew", padx=10, pady=(6, 8))
+
+    def _open_license(self):
+        try:
+            os.startfile(str(ROOT / "LICENSE"))
+        except Exception as exc:
+            self._toast("打开开源许可失败：%s" % exc, "warn")
 
     def _open_project(self):
         import webbrowser
