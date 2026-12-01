@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import copy
-import random
 import threading
 import time
 import traceback
@@ -13,7 +12,6 @@ from pathlib import Path
 from typing import Callable
 
 from config import ROOT
-from .actions import ActionContext, execute_actions
 from .hotkeys import parse_hotkey
 from .log import log
 from .monitor_rules import MonitorEngine

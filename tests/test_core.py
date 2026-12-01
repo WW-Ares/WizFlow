@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 import time
@@ -1575,9 +1574,9 @@ def test_adaptive_poll_and_multiscale_defaults():
     assert effective_poll_ms(rule, group, state, 131.0) == 150
     state.present = False
     assert effective_poll_ms(rule, {"poll_ms": 150, "adaptive_poll": False}, state, 131.0) == 150
-    assert DEFAULTS_RULE["multiscale"] is True
+    assert DEFAULTS_RULE["multiscale"] is False
     assert DEFAULTS_GROUP["adaptive_poll"] is True
-    return "adaptive backoff + multiscale default ok"
+    return "adaptive backoff + multiscale default off ok"
 
 
 def test_native_label_pixel_font():

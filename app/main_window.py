@@ -28,7 +28,7 @@ from core.screen import TemplateMatcher
 from core.rules import BackgroundRuleEngine
 from core.input_broker import INPUT_BROKER
 from core.vdisplay import keepalive
-from core.window_geometry import center_on_primary, primary_work_area, rect_visible_enough
+from core.window_geometry import center_on_primary, rect_visible_enough
 from core.winapi import is_admin, set_awake
 from .page_monitor import MonitorPageMixin
 from .page_record import RecordPageMixin
@@ -434,7 +434,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
 
     def _sync_rule_engine_pause(self):
         try:
-            if bool(self.cfg.get("pause_rules_on_play", False)) and self.player.running:
+            if bool(self.cfg.get("pause_rules_on_play", True)) and self.player.running:
                 self.rules_engine.pause()
             else:
                 self.rules_engine.resume()

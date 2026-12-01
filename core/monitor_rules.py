@@ -20,7 +20,7 @@ DEFAULTS_RULE = {
     "template_rect": [],
     "roi": [],
     "threshold": 0.85,
-    "multiscale": True,
+    "multiscale": False,
     "priority": 50,
     "cooldown_ms": 1000,
     "miss_cooldown_ms": 1000,
@@ -129,7 +129,7 @@ def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
     out["template_rect"] = [_i(v) for v in (d.get("template_rect") or [])][:4]
     out["roi"] = [_i(v) for v in (d.get("roi") or [])][:4]
     out["threshold"] = max(0.1, min(0.999, _f(d.get("threshold", 0.85), 0.85)))
-    out["multiscale"] = bool(d.get("multiscale", True))
+    out["multiscale"] = bool(d.get("multiscale", False))
     out["priority"] = _i(d.get("priority", 50), 50)
     out["cooldown_ms"] = max(0, _i(d.get("cooldown_ms", 1000), 1000))
     out["miss_cooldown_ms"] = max(0, _i(d.get("miss_cooldown_ms", out["cooldown_ms"]),
@@ -410,7 +410,6 @@ class MonitorEngine:
                 continue
 
             now = time.monotonic()
-            miss_fired_this = False
             miss_completion_candidate = False
             for rule in rules:
                 rid = rule["id"]
@@ -467,7 +466,6 @@ class MonitorEngine:
                         continue
                     st.last_miss_fire = now
                     st.absence_fires += 1
-                    miss_fired_this = True
                     if not (rule.get("actions") or []):
                         miss_completion_candidate = True
                     if actions_have_input(acts):

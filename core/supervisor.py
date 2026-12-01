@@ -72,7 +72,7 @@ class ScriptSupervisor(threading.Thread):
                 frame = source.grab(region)
                 threshold = float(cfg.get("threshold", 0.85))
                 res = self.matcher.find(frame, template, threshold,
-                                        bool(cfg.get("multiscale", True)))
+                                        bool(cfg.get("multiscale", False)))
                 hit = res.score >= threshold
                 self.last_score = res.score
                 self.last_error = ""

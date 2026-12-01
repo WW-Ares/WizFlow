@@ -174,6 +174,10 @@ class RegionPicker(tk.Toplevel):
     # ------------------------------------------------------------ 完成
     def _close(self):
         try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
             self.hud.destroy()
         except Exception:
             pass

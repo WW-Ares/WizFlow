@@ -117,14 +117,6 @@ class SettingsPageMixin:
                   text_color="#04121f").pack(anchor="w", pady=(8, 0))
         self.hk_hint = label(hk.body, "热键被占用时会提示；修改后需点应用。", 9)
         self.hk_hint.pack(anchor="w", pady=(4, 0))
-        self.pause_rules_var = tk.BooleanVar(
-            value=bool(self.cfg.get("pause_rules_on_play", False)))
-        sw_pause = ctk.CTkSwitch(hk.body, text="回放期间暂停后台常驻规则",
-                                 variable=self.pause_rules_var, font=(theme.FONT, theme.fs(9)),
-                                 progress_color=theme.ACCENT,
-                                 command=self._toggle_pause_rules)
-        sw_pause.pack(anchor="w", pady=(4, 0))
-        Tooltip(sw_pause, "开启后脚本回放期间暂停后台常驻规则，避免双触发")
 
     def _build_settings_paths_section(self, page):
         toprow = self._settings_toprow
@@ -306,11 +298,6 @@ class SettingsPageMixin:
             webbrowser.open("https://github.com/WW-Ares/WizFlow")
         except Exception as exc:
             self._toast("打开项目主页失败：%s" % exc, "warn")
-
-    def _toggle_pause_rules(self):
-        self.cfg.set("pause_rules_on_play", bool(self.pause_rules_var.get()))
-        self.cfg.save()
-        self._sync_rule_engine_pause()
 
     def _check_hotkey_dup(self):
         names = {"start_pause": "启动/暂停", "stop": "停止", "record": "录制"}

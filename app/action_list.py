@@ -14,25 +14,44 @@ class ActionList(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.actions = [dict(a) for a in (actions or []) if isinstance(a, dict)]
         self.inline = inline
+        self.height = height
         self._drag_idx = None
         self._motion_id = None
         self._release_id = None
-        self.scroll = AutoScrollFrame(self, height=height)
-        self.scroll.pack(fill="x", expand=True)
-        self.box = self.scroll.inner
-        self._refresh()
+        self._scroll = None
+        self._empty = None
+        self.scroll = None
+        self.box = None
+        self._list_host = ctk.CTkFrame(self, fg_color="transparent")
+        self._list_host.pack(fill="both", expand=True)
         ctk.CTkButton(self, text="+ 添加动作", width=96, height=26,
                       fg_color=theme.ACCENT, text_color="#04121f",
                       font=(theme.FONT, theme.fs(9), "bold"),
                       command=self._add).pack(anchor="w", pady=(4, 0))
+        self._refresh()
+
+    def _ensure_scroll(self):
+        if self._scroll is None:
+            self._scroll = AutoScrollFrame(self._list_host, height=self.height)
+            self.scroll = self._scroll
+            self.box = self._scroll.inner
+        self._scroll.pack(fill="both", expand=True)
+        return self._scroll
 
     def _refresh(self):
-        for w in list(self.box.winfo_children()):
-            w.destroy()
+        if self.box is not None:
+            for w in list(self.box.winfo_children()):
+                w.destroy()
         if not self.actions:
-            label(self.box, "还没有动作", 9, theme.MUTED).pack(anchor="w", padx=8, pady=6)
-            self.scroll.capture_wheel()
+            if self._scroll is not None:
+                self._scroll.pack_forget()
+            if self._empty is None:
+                self._empty = label(self._list_host, "还没有动作", 9, theme.MUTED)
+            self._empty.pack(anchor="w", padx=8, pady=6)
             return
+        if self._empty is not None:
+            self._empty.pack_forget()
+        self._ensure_scroll()
         for i, a in enumerate(self.actions):
             row = ctk.CTkFrame(self.box, fg_color="transparent")
             row.pack(fill="x", pady=2)
@@ -57,7 +76,7 @@ class ActionList(ctk.CTkFrame):
         self._release_id = top.bind("<ButtonRelease-1>", self._drag_end, add="+")
 
     def _drag_motion(self, e):
-        if self._drag_idx is None:
+        if self._drag_idx is None or self.box is None:
             return
         rows = [w for w in self.box.winfo_children() if isinstance(w, ctk.CTkFrame)]
         if not rows:

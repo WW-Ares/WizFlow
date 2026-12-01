@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 import customtkinter as ctk
 
@@ -21,7 +21,7 @@ from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
 from .action_list import ActionList
 from core.screen import grab, to_ctk_image, load_image
-from .widgets import AutoScrollFrame, Card, label
+from .widgets import AutoScrollFrame, label, native_label
 from .window_icon import apply_window_icon
 
 KIND_CLICK = "鼠标点击"
@@ -124,6 +124,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.transient(master)
         apply_window_icon(self)
         self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._setup_native_combo_style()
 
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.pack(fill="x", padx=18, pady=(16, 6))
@@ -167,6 +168,41 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.after(120, self._focus)
 
     # ------------------------------------------------------------ helpers
+    def _setup_native_combo_style(self):
+        style = ttk.Style(self)
+        style.configure(
+            "WF.TCombobox",
+            fieldbackground=theme.CARD2,
+            background=theme.CARD2,
+            foreground=theme.TEXT,
+            arrowcolor=theme.MUTED,
+            bordercolor=theme.LINE,
+            lightcolor=theme.LINE,
+            darkcolor=theme.LINE,
+            padding=(6, 4),
+            font=(theme.FONT, theme.fs(9)),
+        )
+        style.map(
+            "WF.TCombobox",
+            fieldbackground=[("readonly", theme.CARD2)],
+            foreground=[("readonly", theme.TEXT)],
+            selectbackground=[("readonly", theme.CARD2)],
+            selectforeground=[("readonly", theme.TEXT)],
+        )
+        self.option_add("*TCombobox*Listbox.background", theme.CARD2)
+        self.option_add("*TCombobox*Listbox.foreground", theme.TEXT)
+        self.option_add("*TCombobox*Listbox.selectBackground", theme.ACCENT)
+        self.option_add("*TCombobox*Listbox.selectForeground", "#04121f")
+
+    def _native_combo(self, parent, variable, values, width=18, command=None):
+        combo = ttk.Combobox(
+            parent, textvariable=variable, values=values, state="readonly",
+            width=width, style="WF.TCombobox", font=(theme.FONT, theme.fs(9)))
+        if command is not None:
+            combo.bind("<<ComboboxSelected>>",
+                       lambda _e: command(variable.get()), add="+")
+        return combo
+
     def _focus(self):
         try:
             self.lift()
@@ -443,142 +479,131 @@ class EventEditorDialog(ctk.CTkToplevel):
         ev = self.event
         self.vars["name"] = tk.StringVar(value=str(ev.get("name", "监控1")))
 
+        def txt(master, content, size=9, color=theme.MUTED, **kwargs):
+            pixel_width = kwargs.pop("width", None)
+            widget = native_label(master, content, size, color, bg=theme.CARD, **kwargs)
+            if pixel_width:
+                # Tk Label width is measured in text units; CTkLabel used pixels.
+                pixel_unit = max(8, int(theme.fs(size)) * 0.55)
+                widget.configure(width=max(1, int(round(float(pixel_width) / pixel_unit))))
+            return widget
+
         card = ctk.CTkFrame(self.body, fg_color=theme.CARD, corner_radius=14,
                             border_width=1, border_color=theme.LINE)
         card.pack(fill="x", padx=4, pady=(6, 4))
-        box = ctk.CTkFrame(card, fg_color="transparent")
-        box.pack(fill="x", padx=14, pady=8)
+        grid = tk.Frame(card, bg=theme.CARD, bd=0, highlightthickness=0)
+        grid.pack(fill="x", padx=12, pady=8)
+        grid.grid_columnconfigure(1, weight=1)
 
-        def row():
-            frame = ctk.CTkFrame(box, fg_color="transparent")
-            frame.pack(fill="x", pady=2)
-            return frame
+        def line(row, title, pady=3):
+            native_label(
+                grid, title, 10, theme.TEXT, bg=theme.CARD, anchor="nw",
+                font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold")).grid(
+                    row=row, column=0, sticky="nw", padx=(0, 12), pady=(pady, 0))
+            host = tk.Frame(grid, bg=theme.CARD, bd=0, highlightthickness=0)
+            host.grid(row=row, column=1, sticky="ew", pady=(pady, 0))
+            return host
 
-        def section(text):
-            ctk.CTkLabel(
-                box, text=text, anchor="w",
-                font=(theme.FONT, theme.fs(11), "bold"),
-                text_color=theme.TEXT).pack(fill="x", pady=(6, 1))
+        head = line(0, "监控目标", pady=0)
+        txt(head, "节点名称", 10, theme.MUTED).pack(side="left")
+        self._entry(head, 250, self.vars["name"], mono=False).pack(side="left", padx=(8, 0))
 
-        head = row()
-        ctk.CTkLabel(head, text="监控目标", anchor="w",
-                     font=(theme.FONT, theme.fs(14), "bold"),
-                     text_color=theme.TEXT).pack(side="left")
-        label(head, "节点名称", 10, theme.MUTED, width=58, anchor="e").pack(
-            side="left", padx=(18, 5))
-        self._entry(head, 220, self.vars["name"], mono=False).pack(side="left")
-
-        section("监控区域")
+        region_row = line(1, "监控区域")
         region = ev.get("region") or [0, 0, 0, 0]
-        region_row = row()
-        label(region_row, "区域", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
         for key, val in zip(("rx", "ry", "rw", "rh"), region):
-            label(region_row, {"rx": "X", "ry": "Y", "rw": "宽", "rh": "高"}[key],
-                  9, theme.MUTED).pack(side="left", padx=(3, 2))
+            txt(region_row, {"rx": "X", "ry": "Y", "rw": "宽", "rh": "高"}[key],
+                9, theme.MUTED).pack(side="left", padx=(0, 3))
             self.vars[key] = tk.StringVar(value=str(int(val)))
-            ent = self._entry(region_row, 58, self.vars[key])
-            ent.pack(side="left")
+            ent = self._entry(region_row, 52, self.vars[key])
+            ent.pack(side="left", padx=(0, 8))
             ent.bind("<FocusOut>", lambda _e: self._refresh_monitor_thumb())
         ctk.CTkButton(region_row, text="框选区域", width=80, height=28,
                       fg_color=theme.ACCENT, hover_color=theme.ACCENT2,
                       text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
-                      command=self._pick_monitor_region).pack(side="left", padx=(8, 4))
+                      command=self._pick_monitor_region).pack(side="left", padx=(4, 4))
         ctk.CTkButton(region_row, text="刷新", width=54, height=28,
                       fg_color=theme.CARD2, hover_color=theme.LINE,
                       font=(theme.FONT, theme.fs(9)),
                       command=self._refresh_monitor_thumb).pack(side="left")
 
-        preview_row = row()
-        label(preview_row, "画面预览", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        preview_row = line(2, "画面预览")
         self.thumb_label = ctk.CTkLabel(
             preview_row, text="框选后自动预览", font=(theme.FONT, theme.fs(9)),
-            text_color=theme.MUTED, width=280, height=58,
+            text_color=theme.MUTED, width=420, height=100,
             fg_color=theme.CARD2, corner_radius=7)
         self.thumb_label.pack(side="left")
-        label(preview_row, "区域坐标可手动微调", 9, theme.MUTED).pack(side="left", padx=(10, 0))
+        txt(preview_row, "坐标可微调", 9, theme.MUTED).pack(side="left", padx=(12, 0))
 
-        section("目标图标")
-        icon_row = row()
-        label(icon_row, "目标图标", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        icon_row = line(3, "目标图标")
         self.tpl_thumb_label = ctk.CTkLabel(
             icon_row, text="无图", font=(theme.FONT, theme.fs(9)),
             text_color=theme.MUTED, width=64, height=46,
             fg_color=theme.CARD2, corner_radius=7)
-        self.tpl_thumb_label.pack(side="left", padx=(0, 6))
+        self.tpl_thumb_label.pack(side="left", padx=(0, 8))
         tpl = str(ev.get("template", "") or "")
         shown = Path(tpl).name if tpl else "（未选择）"
         self.vars["template"] = tk.StringVar(value=shown)
         self._tpl_path = tpl
-        ctk.CTkOptionMenu(icon_row, variable=self.vars["template"],
-                          values=["（未选择）"] + self._monitor_names,
-                          width=190, height=28, fg_color=theme.CARD2,
-                          button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
-                          font=(theme.FONT, theme.fs(10)),
-                          command=self._on_template_pick).pack(side="left")
+        self.template_menu = self._native_combo(
+            icon_row, self.vars["template"], ["（未选择）"] + self._monitor_names,
+            width=24, command=self._on_template_pick)
+        self.template_menu.pack(side="left")
         ctk.CTkButton(icon_row, text="浏览", width=56, height=28,
                       fg_color=theme.CARD2, hover_color=theme.LINE,
                       font=(theme.FONT, theme.fs(9)),
-                      command=self._browse_template).pack(side="left", padx=5)
+                      command=self._browse_template).pack(side="left", padx=6)
         ctk.CTkButton(icon_row, text="画面圈选", width=82, height=28,
                       fg_color=theme.OK, hover_color="#16a34a",
                       text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
                       command=self._capture_monitor_template).pack(side="left")
 
-        match_row = row()
-        label(match_row, "匹配参数", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
-        label(match_row, "阈值", 9, theme.MUTED).pack(side="left", padx=(0, 3))
+        match_row = line(4, "匹配参数")
+        txt(match_row, "阈值", 9, theme.MUTED).pack(side="left", padx=(0, 4))
         self.vars["threshold"] = tk.StringVar(
             value="%g" % float(ev.get("threshold", 0.85) or 0.85))
         self._entry(match_row, 66, self.vars["threshold"]).pack(side="left")
-        label(match_row, "轮询", 9, theme.MUTED).pack(side="left", padx=(14, 3))
+        txt(match_row, "轮询", 9, theme.MUTED).pack(side="left", padx=(14, 4))
         self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
         self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
-        label(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
+        txt(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
         first_rule = (ev.get("rules") or [{}])[0] if isinstance(ev.get("rules"), list) else {}
-        ms_value = first_rule.get("multiscale", ev.get("multiscale", True))
+        ms_value = first_rule.get("multiscale", ev.get("multiscale", False))
         self.multiscale_var = tk.BooleanVar(value=bool(ms_value))
-        ctk.CTkCheckBox(match_row, text="多尺度匹配", variable=self.multiscale_var,
+        ctk.CTkCheckBox(match_row, text="允许图标尺寸变化", variable=self.multiscale_var,
                         font=(theme.FONT, theme.fs(9))).pack(side="left", padx=(14, 0))
-        label(match_row, "尺寸固定时关闭可降 CPU", 9, theme.MUTED).pack(side="left", padx=(6, 0))
+        txt(match_row, "固定尺寸更省 CPU", 9, theme.MUTED).pack(side="left", padx=(6, 0))
 
-        section("运行设置")
-        run_row = row()
-        label(run_row, "命中后", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        run_row = line(5, "运行设置")
         self.run_mode_var = tk.StringVar(value="完成当前步骤")
-        ctk.CTkOptionMenu(
-            run_row, variable=self.run_mode_var,
-            values=["完成当前步骤", "保持监控"], width=126, height=28,
-            fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(9)),
-            command=lambda _v: self._refresh_monitor_policy_fields()).pack(side="left")
-        label(run_row, "时间上限", 9, theme.MUTED).pack(side="left", padx=(14, 4))
+        self.run_mode_menu = self._native_combo(
+            run_row, self.run_mode_var, ["完成当前步骤", "保持监控"], width=16,
+            command=lambda _v: self._refresh_monitor_policy_fields())
+        self.run_mode_menu.pack(side="left")
+        txt(run_row, "时间上限", 9, theme.MUTED).pack(side="left", padx=(14, 4))
         self.time_limit_mode_var = tk.StringVar(value="最多等待")
-        self.time_limit_menu = ctk.CTkOptionMenu(
-            run_row, variable=self.time_limit_mode_var,
-            values=["最多等待", "不限时"], width=98, height=28,
-            fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(9)),
+        self.time_limit_menu = self._native_combo(
+            run_row, self.time_limit_mode_var, ["最多等待", "不限时"], width=12,
             command=lambda _v: self._refresh_monitor_policy_fields())
         self.time_limit_menu.pack(side="left")
         self.time_limit_var = tk.StringVar(value="8000")
         self.time_limit_entry = self._entry(run_row, 78, self.time_limit_var)
         self.time_limit_entry.pack(side="left", padx=(6, 2))
-        self.time_limit_unit = label(run_row, "ms", 9, theme.MUTED)
+        self.time_limit_unit = txt(run_row, "ms", 9, theme.MUTED)
         self.time_limit_unit.pack(side="left")
 
-        timeout_row = row()
-        label(timeout_row, "超时后", 10, theme.MUTED, width=64, anchor="w").pack(side="left")
+        timeout_row = line(6, "超时后")
         self.after_timeout_var = tk.StringVar(value="继续下一步")
-        ctk.CTkOptionMenu(
-            timeout_row, variable=self.after_timeout_var,
-            values=["继续下一步", "停止当前脚本"], width=126, height=28,
-            fg_color=theme.CARD2, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(9))).pack(side="left")
-        label(timeout_row, "到达时间上限仍未命中时执行未命中动作", 9, theme.MUTED).pack(
+        self.after_timeout_menu = self._native_combo(
+            timeout_row, self.after_timeout_var, ["继续下一步", "停止当前脚本"], width=16)
+        self.after_timeout_menu.pack(side="left")
+        txt(timeout_row, "到达时间上限仍未命中时执行未命中动作", 9, theme.MUTED).pack(
             side="left", padx=(14, 0))
 
-        action_row = ctk.CTkFrame(self.body, fg_color="transparent")
+        action_row = tk.Frame(self.body, bg=theme.BG, height=166,
+                              bd=0, highlightthickness=0)
         action_row.pack(fill="x", padx=4, pady=(6, 4))
+        action_row.grid_propagate(False)
+        action_row.grid_rowconfigure(0, weight=1)
         action_row.grid_columnconfigure(0, weight=1, uniform="monitor_actions")
         action_row.grid_columnconfigure(1, weight=1, uniform="monitor_actions")
 
@@ -587,12 +612,11 @@ class EventEditorDialog(ctk.CTkToplevel):
                                      border_width=1, border_color=theme.LINE)
             box_frame.grid(row=0, column=column, sticky="nsew",
                            padx=(0, 5) if column == 0 else (5, 0))
-            ctk.CTkLabel(box_frame, text=title, anchor="w",
-                         font=(theme.FONT, theme.fs(10), "bold"),
-                         text_color=theme.TEXT).pack(
+            native_label(box_frame, title, 10, theme.TEXT, bg=theme.CARD, anchor="w",
+                         font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold")).pack(
                 fill="x", padx=10, pady=(7, 0))
-            widget = ActionList(box_frame, actions, height=48, inline=True)
-            widget.pack(fill="x", padx=8, pady=(2, 7))
+            widget = ActionList(box_frame, actions, height=126, inline=True)
+            widget.pack(fill="both", expand=True, padx=8, pady=(0, 18))
             setattr(self, attr, widget)
 
         action_box(0, "命中动作", ev.get("on_hit"), "hit_actions")
@@ -643,38 +667,20 @@ class EventEditorDialog(ctk.CTkToplevel):
             root = root.winfo_toplevel() if root is not None else None
         except Exception:
             root = None
-        root_state = ""
-        try:
-            if root is not None:
-                root.update_idletasks()
-                root_state = str(root.state())
-        except Exception:
-            pass
 
         try:
             self.grab_release()
         except Exception:
             pass
         self.update_idletasks()
+        # 主窗口保持可见，只隐藏编辑窗口；全屏遮罩本身会拦截鼠标。
         self.withdraw()
 
-        def hide_main():
-            if root is None:
-                return
-            # 使用 withdraw 而非 iconify：部分 Windows 环境下，主窗口 iconify
-            # 后全屏框选层虽然可见，但无法收到鼠标事件。
-            try:
-                root.withdraw()
-            except Exception:
-                pass
-
         def restore():
+            if not self.winfo_exists():
+                return
             try:
-                if root is not None:
-                    root.deiconify()
-                    if root_state == "zoomed":
-                        root.state("zoomed")
-                    root.lift()
+                self.state("normal")
             except Exception:
                 pass
             try:
@@ -688,10 +694,10 @@ class EventEditorDialog(ctk.CTkToplevel):
 
         def done(rect, capture=False):
             self._set_monitor_region(rect)
-            self.after(120, restore)
+            self.after(80, restore)
 
         def cancelled():
-            self.after(120, restore)
+            self.after(80, restore)
 
         def open_picker():
             try:
@@ -699,8 +705,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             except Exception:
                 restore()
 
-        self.after(120, hide_main)
-        self.after(280, open_picker)
+        self.after(80, open_picker)
 
     def _set_preview_image(self, widget, ref_attr, image):
         # CTkLabel.configure 会先处理 text、后处理 image。先换图并保留新引用，
@@ -735,7 +740,7 @@ class EventEditorDialog(ctk.CTkToplevel):
                 raise ValueError("空画面")
             from PIL import Image
             pil = to_ctk_image(frame)
-            pil.thumbnail((280, 58), Image.LANCZOS)
+            pil.thumbnail((420, 100), Image.LANCZOS)
             cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
             self._set_preview_image(self.thumb_label, "_thumb_img", cimg)
         except Exception as exc:

@@ -638,14 +638,33 @@ class RuleDialog(CleanToplevel):
                                fg_color=theme.CARD2, button_color=theme.LINE,
                                font=(theme.FONT, theme.fs(10)),
                                dropdown_font=(theme.FONT, theme.fs(10)))
-        gm.grid(row=3, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(6, 3))
+        gm.grid(row=3, column=1, sticky="w", padx=(6, 18), pady=(6, 3))
         Tooltip(gm, "加入关联组后按组策略（互斥/全部/顺序）触发")
 
+        match_opts = ctk.CTkFrame(grid, fg_color="transparent")
+        match_opts.grid(row=3, column=2, columnspan=4, sticky="w",
+                        padx=(18, 0), pady=(6, 3))
+        label(match_opts, "缩放匹配", 9, theme.MUTED).pack(side="left")
+        self.multiscale_var = tk.BooleanVar(value=bool(self.rule.get("multiscale", False)))
+        ms = ctk.CTkCheckBox(match_opts, text="允许图标尺寸变化",
+                             variable=self.multiscale_var, font=(theme.FONT, theme.fs(9)),
+                             checkbox_width=18, checkbox_height=18)
+        ms.pack(side="left", padx=(6, 0))
+        Tooltip(ms, "默认关闭。图标可能随窗口缩放或 DPI 变化时再开启；固定尺寸关闭可明显降低 CPU")
+        if self.scope != "node":
+            self.yield_var = tk.BooleanVar(value=bool(self.rule.get("yield_to_script", True)))
+            label(match_opts, "监控让位", 9, theme.MUTED).pack(side="left", padx=(18, 0))
+            yield_cb = ctk.CTkCheckBox(
+                match_opts, text="脚本监控同图案时让位", variable=self.yield_var,
+                font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18)
+            yield_cb.pack(side="left", padx=(6, 0))
+            Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
+
         label(grid, "二级监控范围", 9, theme.MUTED).grid(
-            row=3, column=3, sticky="w", padx=(18, 0), pady=(6, 3))
+            row=4, column=0, sticky="w", pady=(4, 2))
         self.roi = list(self.rule.get("roi") or [0, 0, 0, 0])
         roi_btn = ctk.CTkFrame(grid, fg_color="transparent")
-        roi_btn.grid(row=3, column=4, columnspan=3, sticky="w", padx=(6, 0), pady=(6, 3))
+        roi_btn.grid(row=4, column=1, columnspan=5, sticky="w", padx=(6, 0), pady=(4, 2))
         self.btn_roi_all = ctk.CTkButton(roi_btn, text="整个监控区域", width=118, height=28,
                                          fg_color=theme.ACCENT, text_color="#04121f",
                                          hover_color="#0ea5e9", font=(theme.FONT, theme.fs(9)),
@@ -658,26 +677,8 @@ class RuleDialog(CleanToplevel):
                                           command=self._select_roi)
         self.btn_roi_pick.pack(side="left", padx=8)
         Tooltip(self.btn_roi_pick, "只在框选的二级范围内搜索")
+        label(roi_btn, "大区域建议框选二级范围", 9, theme.MUTED).pack(side="left", padx=(10, 0))
         self._refresh_roi_label()
-
-        if self.scope != "node":
-            from core.rule_eval import actions_have_input
-            self.yield_var = tk.BooleanVar(value=bool(self.rule.get("yield_to_script", True)))
-            if actions_have_input(self.actions):
-                yield_cb = ctk.CTkCheckBox(
-                    top, text="脚本监控同图案时让位", variable=self.yield_var,
-                    font=(theme.FONT, theme.fs(10)), checkbox_width=18, checkbox_height=18)
-                yield_cb.pack(anchor="w", padx=14, pady=(0, 6))
-                Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
-
-        label(grid, "缩放匹配", 9, theme.MUTED).grid(row=4, column=0, sticky="w", pady=(4, 2))
-        self.multiscale_var = tk.BooleanVar(value=bool(self.rule.get("multiscale", True)))
-        ms = ctk.CTkCheckBox(grid, text="允许图标尺寸变化（多尺度匹配）",
-                             variable=self.multiscale_var, font=(theme.FONT, theme.fs(9)))
-        ms.grid(row=4, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=(4, 2))
-        Tooltip(ms, "图标尺寸固定时取消勾选可明显降低 CPU；取消后只按原尺寸匹配")
-        label(grid, "大区域建议框选二级范围", 9, theme.MUTED).grid(
-            row=4, column=4, columnspan=2, sticky="w", padx=(18, 0), pady=(4, 2))
 
         icon_row = ctk.CTkFrame(top, fg_color="transparent")
         icon_row.pack(fill="x", padx=14, pady=(0, 6))

@@ -21,7 +21,9 @@ from core.log import log
 from core.monitor_rules import group_to_event, normalize_monitor_group
 from core.script import ScriptDoc, describe_event, list_scripts, new_script_path
 from .event_editor import EventEditorDialog
-from .widgets import Card, Tooltip, bind_auto_tree_scrollbar, entry, label, native_label
+from .widgets import (Card, Tooltip, bind_auto_tree_scrollbar,
+                      bind_tree_cell_overflow, clear_tree_cell_data, entry,
+                      insert_tree_row, label, native_label, refresh_tree_cell_text)
 
 
 DRAFT_FILE = LOGS_DIR / "draft_autosave.json"
@@ -144,8 +146,19 @@ class RecordPageMixin:
         Tooltip(self.speed_menu, "回放速度倍率；自定义可输入任意倍率")
         native_label(head, "0 = 无限循环", 9).pack(side="left", padx=(10, 0))
 
+        pause_row = ctk.CTkFrame(play.body, fg_color="transparent")
+        pause_row.pack(fill="x", pady=(8, 0))
+        self.pause_rules_var = tk.BooleanVar(
+            value=bool(self.cfg.get("pause_rules_on_play", True)))
+        sw_pause = ctk.CTkSwitch(
+            pause_row, text="回放期间暂停后台常驻规则",
+            variable=self.pause_rules_var, font=(theme.FONT, theme.fs(10)),
+            progress_color=theme.ACCENT, command=self._toggle_pause_rules)
+        sw_pause.pack(anchor="w")
+        Tooltip(sw_pause, "开启后脚本回放期间暂停后台常驻规则，避免双触发")
+
         btns = ctk.CTkFrame(play.body, fg_color="transparent")
-        btns.pack(fill="x", pady=(10, 8))
+        btns.pack(fill="x", pady=(8, 8))
         self.btn_play = ctk.CTkButton(btns, text="▶  启动    F6", height=40,
                                       fg_color=theme.OK, hover_color="#16a34a",
                                       text_color="#04121f", font=(theme.FONT, theme.fs(13), "bold"),
@@ -155,7 +168,7 @@ class RecordPageMixin:
         self._btn(btns, "停止", self._stop_play, width=64, color=theme.DANGER,
                   text_color="white").pack(side="left")
 
-        self.play_log = ctk.CTkTextbox(play.body, height=120, fg_color=theme.BG2,
+        self.play_log = ctk.CTkTextbox(play.body, height=96, fg_color=theme.BG2,
                                        text_color=theme.MUTED, font=(theme.MONO, theme.fs(10)),
                                        corner_radius=8)
         self.play_log.pack(fill="both", expand=True, pady=(8, 0))
@@ -218,17 +231,40 @@ class RecordPageMixin:
         heads = {"idx": "序号", "delay": "延迟(ms)", "kind": "类型",
                  "action": "动作", "params": "坐标 / 参数", "note": "备注"}
         widths = {"idx": 64, "delay": 84, "kind": 80, "action": 160, "params": 330, "note": 160}
+        self._event_cols = cols
+        self._event_col_mins = {c: 48 for c in cols}
+        self._event_col_mins["note"] = 80
+        self._event_base_widths = dict(widths)
+        self._event_col_layout_width = 0
+        self._event_drag = None
+        self._event_drag_job = None
         self.event_tree = ttk.Treeview(tables, columns=cols, show="headings",
                                        style="WF.Treeview", selectmode="extended")
         for c in cols:
             self.event_tree.heading(c, text=heads[c])
-            self.event_tree.column(c, width=widths[c], minwidth=48, anchor="w",
-                                   stretch=(c in ("params", "note")))
+            self.event_tree.column(c, width=widths[c], minwidth=self._event_col_mins[c],
+                                   anchor="w", stretch=False)
         vs = ttk.Scrollbar(tables, orient="vertical", command=self.event_tree.yview,
                            style="WF.Vertical.TScrollbar")
         self.event_tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="right", fill="y")
         bind_auto_tree_scrollbar(self.event_tree, vs)
+        self.event_tree.bind("<Configure>", self._fit_event_columns, add="+")
+        bind_tree_cell_overflow(self.event_tree)
+        fixed_tag = "WizFlowEventFixed%d" % id(self.event_tree)
+        tags = list(self.event_tree.bindtags())
+        if fixed_tag not in tags:
+            insert_at = tags.index("Treeview") if "Treeview" in tags else len(tags)
+            tags.insert(insert_at, fixed_tag)
+            self.event_tree.bindtags(tuple(tags))
+        self.event_tree.bind_class(
+            fixed_tag, "<ButtonPress-1>", self._on_event_column_press, add="+")
+        self.event_tree.bind_class(
+            fixed_tag, "<Motion>", self._on_event_column_motion, add="+")
+        self.event_tree.bind_class(
+            fixed_tag, "<B1-Motion>", self._on_event_column_drag, add="+")
+        self.event_tree.bind_class(
+            fixed_tag, "<ButtonRelease-1>", self._on_event_column_release, add="+")
         self.event_tree.tag_configure("even", background=theme.BG2)
         self.event_tree.tag_configure("odd", background="#111c30")
         self.event_tree.bind("<Double-1>", lambda _e: self._edit_event())
@@ -349,8 +385,133 @@ class RecordPageMixin:
         self._rebuild_events()
         self._toast("已清空（未保存）", "warn")
 
+    def _fit_event_columns(self, event=None):
+        if not hasattr(self, "event_tree"):
+            return
+        if event is not None and getattr(event, "widget", None) is not self.event_tree:
+            return
+        try:
+            width = int(getattr(event, "width", 0) or self.event_tree.winfo_width())
+            width = max(1, width - 1)
+            if width == getattr(self, "_event_col_layout_width", 0):
+                return
+            self._event_col_layout_width = width
+            cols = self._event_cols
+            mins = self._event_col_mins
+            widths = dict(self._event_base_widths)
+            note_width = width - sum(widths[c] for c in cols[:-1])
+            if note_width < mins["note"]:
+                deficit = mins["note"] - note_width
+                for c in ("params", "action", "kind", "delay", "idx"):
+                    cut = min(deficit, max(0, widths[c] - mins[c]))
+                    widths[c] -= cut
+                    deficit -= cut
+                    if deficit <= 0:
+                        break
+                note_width = mins["note"]
+            widths["note"] = max(mins["note"], note_width)
+            widths["note"] += width - sum(widths.values())
+            for c in cols:
+                self.event_tree.column(c, width=max(mins[c], int(widths[c])))
+            refresh_tree_cell_text(self.event_tree)
+        except Exception:
+            pass
+
+    def _event_separator_column(self, x):
+        if int(x) <= 3:
+            return None
+        total = 0
+        best = None
+        for idx, col in enumerate(self._event_cols):
+            total += int(self.event_tree.column(col, "width"))
+            distance = abs(int(x) - total)
+            if best is None or distance < best[0]:
+                best = (distance, idx)
+            if distance <= 5:
+                return idx
+        return best[1] if best and best[0] <= 9 else None
+
+    def _event_internal_separator(self, event):
+        if self.event_tree.identify_region(event.x, event.y) != "separator":
+            return None
+        left_idx = self._event_separator_column(event.x)
+        if left_idx is None or left_idx >= len(self._event_cols) - 1:
+            return None
+        return left_idx
+
+    def _on_event_column_press(self, event):
+        if getattr(event, "widget", None) is not self.event_tree:
+            return None
+        self._event_drag = None
+        try:
+            if self.event_tree.identify_region(event.x, event.y) != "separator":
+                return None
+            left_idx = self._event_internal_separator(event)
+            if left_idx is None:
+                self.event_tree.configure(cursor="")
+                return "break"
+            left_col = self._event_cols[left_idx]
+            right_col = self._event_cols[left_idx + 1]
+            widths = {c: int(self.event_tree.column(c, "width")) for c in self._event_cols}
+            self._event_drag = {
+                "left_col": left_col,
+                "right_col": right_col,
+                "start_x": int(event.x),
+                "start_left": widths[left_col],
+                "start_right": widths[right_col],
+                "min_left": self._event_col_mins[left_col],
+                "min_right": self._event_col_mins[right_col],
+            }
+            return "break"
+        except Exception:
+            self._event_drag = None
+            return None
+
+    def _on_event_column_motion(self, event):
+        if getattr(event, "widget", None) is not self.event_tree:
+            return None
+        try:
+            if self.event_tree.identify_region(event.x, event.y) != "separator":
+                return None
+            if self._event_internal_separator(event) is None:
+                self.event_tree.configure(cursor="")
+                return "break"
+        except Exception:
+            pass
+        return None
+
+    def _on_event_column_drag(self, event):
+        drag = self._event_drag
+        if not drag:
+            return None
+        try:
+            delta = drag["start_x"] - int(event.x)
+            max_right = drag["start_right"] + (drag["start_left"] - drag["min_left"])
+            right_width = drag["start_right"] + delta
+            right_width = max(drag["min_right"], min(max_right, right_width))
+            left_width = drag["start_left"] + drag["start_right"] - right_width
+            self.event_tree.column(drag["right_col"], width=right_width)
+            self.event_tree.column(drag["left_col"], width=left_width)
+            if self._event_drag_job is None:
+                self._event_drag_job = self.after_idle(self._refresh_event_after_resize)
+            return "break"
+        except Exception:
+            return "break"
+
+    def _refresh_event_after_resize(self):
+        self._event_drag_job = None
+        refresh_tree_cell_text(self.event_tree)
+
+    def _on_event_column_release(self, _event):
+        if not self._event_drag:
+            return None
+        self._event_drag = None
+        self._refresh_event_after_resize()
+        return "break"
+
     def _rebuild_events(self):
         try:
+            clear_tree_cell_data(self.event_tree)
             for item in self.event_tree.get_children():
                 self.event_tree.delete(item)
         except Exception:
@@ -362,7 +523,7 @@ class RecordPageMixin:
     def _insert_tree_row(self, idx: int, ev: dict):
         d = describe_event(ev)
         try:
-            self.event_tree.insert("", "end", iid=str(idx), values=(
+            insert_tree_row(self.event_tree, "", "end", iid=str(idx), values=(
                 "%04d" % (idx + 1), "%g" % d["delay"], d["kind"], d["action"],
                 d["params"], d["note"]), tags=("odd" if idx % 2 else "even",))
         except Exception:
@@ -785,6 +946,11 @@ class RecordPageMixin:
             return float(self.speed_var.get().lower().rstrip("x"))
         except Exception:
             return 1.0
+
+    def _toggle_pause_rules(self):
+        self.cfg.set("pause_rules_on_play", bool(self.pause_rules_var.get()))
+        self.cfg.save()
+        self._sync_rule_engine_pause()
 
     def _toggle_play(self):
         if self.player.running:

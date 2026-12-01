@@ -8,7 +8,7 @@
   {"type":"event","event_type":"EX","delay":100,"action_type":"input","action":"text"}
 监控：
   {"type":"monitor","name":"...","region":[x,y,w,h],"template":"icons/x.png",
-   "threshold":0.85,"poll_ms":150,"timeout_ms":8000,"multiscale":true,
+   "threshold":0.85,"poll_ms":150,"timeout_ms":8000,"multiscale":false,
    "click_sync":true,"click_button":"left","offset_x":0,"offset_y":0,"hold_ms":40,
    "on_match":[...],"on_timeout":[...]}
 """

@@ -362,7 +362,7 @@ class TemplateMatcher:
                            result.w, result.h, result.scale)
 
     def find(self, frame_bgr: np.ndarray, template_path: str,
-             threshold: float = 0.85, multiscale: bool = True,
+             threshold: float = 0.85, multiscale: bool = False,
              scale_range=(0.55, 1.45), scale_step: float = 0.1) -> MatchResult:
         if frame_bgr is None or frame_bgr.size == 0:
             return MatchResult()
@@ -474,7 +474,7 @@ def offset_rect(rect, dx: int, dy: int):
 
 def wait_for_match(matcher: TemplateMatcher, region, template: str, threshold: float,
                    poll_ms: int, timeout_ms: int, stop_event: threading.Event,
-                   multiscale: bool = True, on_probe=None) -> tuple[MatchResult, np.ndarray | None]:
+                   multiscale: bool = False, on_probe=None) -> tuple[MatchResult, np.ndarray | None]:
     """阻塞轮询直到命中或超时；返回 (结果, 命中帧)。超时返回 score < threshold 的最佳结果。"""
     t0 = time.perf_counter()
     best = MatchResult()

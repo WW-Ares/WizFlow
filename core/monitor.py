@@ -26,7 +26,7 @@ class MonitorProfile:
     threshold: float = 0.85
     poll_ms: int = 150
     timeout_ms: int = 8000
-    multiscale: bool = True
+    multiscale: bool = False
     hit_action: str = "mouse"
     key_combo: str = "1"
     key_hold_ms: int = 40
@@ -70,7 +70,7 @@ class MonitorProfile:
             threshold=float(d.get("threshold", 0.85)),
             poll_ms=max(20, int(d.get("poll_ms", 150))),
             timeout_ms=max(0, int(d.get("timeout_ms", 8000))),
-            multiscale=bool(d.get("multiscale", True)),
+            multiscale=bool(d.get("multiscale", False)),
             hit_action=str(d.get("hit_action", "mouse")),
             key_combo=str(d.get("key_combo", "1")),
             key_hold_ms=max(1, int(d.get("key_hold_ms", 40))),

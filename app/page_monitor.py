@@ -37,7 +37,9 @@ from .monitor_policy_dialog import MonitorPolicyDialog
 from .point_picker import PointPicker
 from .key_record_dialog import KeyRecordDialog
 from .widgets import (AutoScrollFrame, Card, ImagePanel, Tooltip,
-                      bind_auto_tree_scrollbar, entry, label)
+                      bind_auto_tree_scrollbar, bind_tree_cell_overflow,
+                      clear_tree_cell_data, entry, insert_tree_row, label,
+                      refresh_tree_cell_text)
 from .window_picker import WindowPicker
 
 
@@ -639,14 +641,19 @@ class MonitorPageMixin:
         cols = ("name", "status", "actions", "ops")
         heads = {"name": "规则", "status": "状态", "actions": "动作", "ops": "⋯"}
         widths = {"name": 110, "status": 120, "actions": 180, "ops": 30}
+        self._rule_cols = cols
+        self._rule_col_mins = {"name": 44, "status": 44, "actions": 56, "ops": 28}
+        self._rule_col_weights = {"name": 0.27, "status": 0.25, "actions": 0.48}
+        self._rule_col_layout_width = 0
+        self._rule_drag = None
+        self._rule_drag_job = None
         self.rules_tree = ttk.Treeview(wrap, columns=cols, show="headings",
                                        selectmode="browse", height=12, style="WF.Treeview")
         for col in cols:
             self.rules_tree.heading(col, text=heads[col])
-            self.rules_tree.column(col, width=widths[col],
-                                   minwidth=28 if col == "ops" else 40,
+            self.rules_tree.column(col, width=widths[col], minwidth=20,
                                    anchor="center" if col == "ops" else "w",
-                                   stretch=col in ("name", "status", "actions"))
+                                   stretch=False)
         vs = ttk.Scrollbar(wrap, orient="vertical", command=self.rules_tree.yview,
                            style="WF.Vertical.TScrollbar")
         self.rules_tree.pack(side="left", fill="both", expand=True)
@@ -655,6 +662,23 @@ class MonitorPageMixin:
         self.rules_tree.tag_configure("normal", foreground=theme.TEXT)
         self.rules_tree.tag_configure("resident", foreground=theme.ACCENT)
         self.rules_tree.tag_configure("disabled", foreground=theme.MUTED)
+        self.rules_tree.bind("<Configure>", self._fit_rules_columns, add="+")
+        drag_tag = "WizFlowRuleDrag%d" % id(self.rules_tree)
+        tags = list(self.rules_tree.bindtags())
+        if drag_tag not in tags:
+            insert_at = tags.index("Treeview") if "Treeview" in tags else len(tags)
+            tags.insert(insert_at, drag_tag)
+            self.rules_tree.bindtags(tuple(tags))
+        self._rule_drag_tag = drag_tag
+        self.rules_tree.bind_class(drag_tag, "<ButtonPress-1>",
+                                   self._on_rules_column_press, add="+")
+        self.rules_tree.bind_class(drag_tag, "<B1-Motion>",
+                                   self._on_rules_column_motion, add="+")
+        self.rules_tree.bind_class(drag_tag, "<ButtonRelease-1>",
+                                   self._on_rules_column_release, add="+")
+        self.rules_tree.bind_class(drag_tag, "<Motion>",
+                                   self._on_rules_column_cursor, add="+")
+        bind_tree_cell_overflow(self.rules_tree)
         self.rules_tree.bind("<Double-1>", self._on_rules_double_click)
         self.rules_tree.bind("<Return>", lambda _e: self._edit_selected_rule())
         self.rules_tree.bind("<Button-3>", self._on_rules_context_menu)
@@ -662,8 +686,130 @@ class MonitorPageMixin:
         self.rules_tree.bind("<space>", lambda _e: self._toggle_selected_enabled())
         self.rules_tree.bind("<Control-r>", lambda _e: self._toggle_selected_resident())
 
+    def _fit_rules_columns(self, event=None):
+        """按 Treeview 可视宽度分配列宽，始终限制在后台监控卡片内。"""
+        if not hasattr(self, "rules_tree"):
+            return
+        if event is not None and getattr(event, "widget", None) is not self.rules_tree:
+            return
+        try:
+            width = int(getattr(event, "width", 0) or self.rules_tree.winfo_width())
+            width = max(1, width - 1)
+            if width == getattr(self, "_rule_col_layout_width", 0):
+                return
+            self._rule_col_layout_width = width
+            cols = self._rule_cols
+            mins = self._rule_col_mins
+            if width > sum(mins.values()):
+                widths = dict(mins)
+                extra = width - sum(mins.values())
+                for col in ("name", "status", "actions"):
+                    widths[col] += int(extra * self._rule_col_weights[col])
+            else:
+                weights = {"name": 0.26, "status": 0.24, "actions": 0.42, "ops": 0.08}
+                widths = {col: int(width * weights[col]) for col in cols}
+            delta = width - sum(widths.values())
+            widths["actions"] += delta
+            for col in cols:
+                self.rules_tree.column(col, width=max(12, int(widths[col])))
+            refresh_tree_cell_text(self.rules_tree)
+        except Exception:
+            pass
+
+    def _rule_separator_column(self, x):
+        total = 0
+        best = None
+        for idx, col in enumerate(self._rule_cols):
+            total += int(self.rules_tree.column(col, "width"))
+            distance = abs(int(x) - total)
+            if best is None or distance < best[0]:
+                best = (distance, idx)
+            if distance <= 5:
+                return idx + 1 if idx + 1 < len(self._rule_cols) else None
+        if best and best[0] <= 9 and best[1] + 1 < len(self._rule_cols):
+            return best[1] + 1
+        return None
+
+    def _on_rules_column_cursor(self, event):
+        if not hasattr(self, "rules_tree"):
+            return None
+        try:
+            if self.rules_tree.identify_region(event.x, event.y) != "separator":
+                return None
+            col_idx = self._rule_separator_column(event.x)
+            if col_idx is None or self._rule_cols[col_idx] == "ops":
+                self.rules_tree.configure(cursor="")
+                return "break"
+        except Exception:
+            pass
+        return None
+
+    def _on_rules_column_press(self, event):
+        if not hasattr(self, "rules_tree"):
+            return None
+        self._rule_drag = None
+        try:
+            if self.rules_tree.identify_region(event.x, event.y) != "separator":
+                return None
+            col_idx = self._rule_separator_column(event.x)
+            if col_idx is None:
+                self.rules_tree.configure(cursor="")
+                return "break"
+            col = self._rule_cols[col_idx]
+            left_col = self._rule_cols[col_idx - 1]
+            if col not in ("status", "actions") or left_col not in ("name", "status"):
+                self.rules_tree.configure(cursor="")
+                return "break"
+            widths = {c: int(self.rules_tree.column(c, "width")) for c in self._rule_cols}
+            self._rule_drag = {
+                "col": col,
+                "left_col": left_col,
+                "start_x": int(event.x),
+                "start_width": widths[col],
+                "start_left_width": widths[left_col],
+                "min_width": self._rule_col_mins[col],
+                "min_left_width": self._rule_col_mins[left_col],
+            }
+            return "break"
+        except Exception:
+            self._rule_drag = None
+            return None
+
+    def _on_rules_column_motion(self, event):
+        drag = self._rule_drag
+        if not drag:
+            return None
+        try:
+            col = drag["col"]
+            left_col = drag["left_col"]
+            delta = drag["start_x"] - int(event.x)
+            max_width = drag["start_width"] + (drag["start_left_width"] - drag["min_left_width"])
+            width = drag["start_width"] + delta
+            width = max(drag["min_width"], min(max_width, width))
+            left_width = drag["start_width"] + drag["start_left_width"] - width
+
+            self.rules_tree.column(col, width=width)
+            self.rules_tree.column(left_col, width=left_width)
+            if self._rule_drag_job is None:
+                self._rule_drag_job = self.after_idle(self._refresh_rules_after_resize)
+            return "break"
+        except Exception:
+            return "break"
+
+    def _refresh_rules_after_resize(self):
+        self._rule_drag_job = None
+        refresh_tree_cell_text(self.rules_tree)
+
+    def _on_rules_column_release(self, _event):
+        if not self._rule_drag:
+            return None
+        self._rule_drag = None
+        self._refresh_rules_after_resize()
+        return "break"
+
     def _start_monitor_rules_render(self):
         self._refresh_rules_list()
+        self._fit_rules_columns()
         self.after(1000, self._rules_status_tick)
 
     # ------------------------------------------------------------ 规则列表
@@ -717,13 +863,14 @@ class MonitorPageMixin:
         if not hasattr(self, "rules_tree"):
             return
         selected = self._selected_rule_id()
+        clear_tree_cell_data(self.rules_tree)
         for iid in self.rules_tree.get_children():
             self.rules_tree.delete(iid)
         rules, action_summary = self._filtered_rules()
         if not rules:
-            self.rules_tree.insert("", "end", iid="__empty__",
-                                   values=("还没有监控规则", "在列表空白处右键新建规则", "", "⋯"),
-                                   tags=("disabled",))
+            insert_tree_row(self.rules_tree, "", "end", iid="__empty__",
+                            values=("还没有监控规则", "在列表空白处右键新建规则", "", "⋯"),
+                            tags=("disabled",))
             self._refresh_multi_label()
             return
         for rule in rules:
@@ -731,8 +878,8 @@ class MonitorPageMixin:
             enabled = bool(rule.get("enabled", True))
             resident = bool(rule.get("resident", False))
             tag = "disabled" if not enabled else ("resident" if resident else "normal")
-            self.rules_tree.insert(
-                "", "end", iid=rid,
+            insert_tree_row(
+                self.rules_tree, "", "end", iid=rid,
                 values=("%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 50)),
                         "已停用" if not enabled else ("未常驻" if not resident else "等待检测"),
                         self._rule_action_text(rule, action_summary),

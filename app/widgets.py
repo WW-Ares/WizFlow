@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from tkinter import font as tkfont, ttk
 from typing import Callable
 
 import customtkinter as ctk
@@ -145,9 +146,9 @@ class CleanToplevel(ctk.CTkToplevel):
 
 
 class Tooltip:
-    """悬停提示：延迟显示在控件下方，离开/点击自动隐藏。"""
+    """悬停提示：按实际文本测量，并限制在屏幕可见区域内。"""
 
-    def __init__(self, widget, text: str = "", delay: int = 400, wraplength: int = 360):
+    def __init__(self, widget, text: str = "", delay: int = 400, wraplength: int = 420):
         self.widget = widget
         self.text = text
         self.delay = delay
@@ -171,29 +172,77 @@ class Tooltip:
         except Exception:
             pass
 
+    def show_at(self, text: str, x_root: int, y_root: int, anchor_height: int = 0) -> None:
+        """在指定屏幕坐标显示提示，供表格单元格等非控件锚点复用。"""
+        self._hide()
+        text = str(text or "")
+        if not text:
+            return
+        self._show_text(text, int(x_root), int(y_root), max(0, int(anchor_height)))
+
     def _show(self):
         self._job = None
         if not self.text:
             return
         try:
+            self._show_text(self.text, self.widget.winfo_rootx(), self.widget.winfo_rooty(),
+                            self.widget.winfo_height())
+        except Exception:
+            self._tip = None
+
+    def _show_text(self, text: str, x_root: int, y_root: int, anchor_height: int):
+        try:
             tip = tk.Toplevel(self.widget)
             tip.overrideredirect(True)
             tip.attributes("-topmost", True)
+            tip.attributes("-alpha", 0.0)
             tip.configure(bg=theme.LINE)
-            box = ctk.CTkFrame(tip, fg_color=theme.CARD2, corner_radius=6)
+
+            box = tk.Frame(tip, bg=theme.LINE)
             box.pack(fill="both", expand=True, padx=1, pady=1)
-            lbl = ctk.CTkLabel(box, text=self.text, justify="left", anchor="w",
-                               wraplength=self.wraplength, text_color=theme.TEXT,
-                               font=(theme.FONT, theme.fs(9)))
-            lbl.pack(padx=10, pady=8)
+            lbl = native_label(
+                box, text, 9, theme.TEXT, bg=theme.CARD2,
+                justify="left", anchor="w", padx=10, pady=8, bd=0)
+            lbl.pack(fill="both", expand=True)
+
+            margin = 6
+            sw = tip.winfo_screenwidth()
+            sh = tip.winfo_screenheight()
+            max_w = max(180, sw - margin * 2)
+            max_h = max(80, sh - margin * 2)
+            wrap = min(max(180, int(self.wraplength)), max_w - 24)
+            lbl.configure(wraplength=wrap)
             tip.update_idletasks()
-            w = min(self.wraplength + 24, max(120, lbl.winfo_reqwidth() + 24))
-            h = lbl.winfo_reqheight() + 18
-            wx = self.widget.winfo_rootx()
-            wy = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-            sw = self.widget.winfo_screenwidth()
-            x = max(4, min(wx, sw - w - 4))
-            tip.geometry("%dx%d+%d+%d" % (w, h, x, wy))
+
+            # 极长说明先尝试加宽重排，避免高度超过屏幕而被裁切。
+            req_h = tip.winfo_reqheight()
+            if req_h > max_h:
+                for candidate in (min(560, max_w - 24), max_w - 24):
+                    if candidate <= wrap:
+                        continue
+                    lbl.configure(wraplength=candidate)
+                    tip.update_idletasks()
+                    wrap = candidate
+                    req_h = tip.winfo_reqheight()
+                    if req_h <= max_h:
+                        break
+
+            w = min(max_w, max(120, tip.winfo_reqwidth()))
+            h = min(max_h, max(1, req_h))
+            below = y_root + anchor_height + 6
+            above = y_root - h - 6
+            if below + h <= sh - margin:
+                y = below
+            elif above >= margin:
+                y = above
+            else:
+                y = max(margin, min(below, sh - h - margin))
+            x = max(margin, min(x_root, sw - w - margin))
+
+            tip.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            tip.update_idletasks()
+            tip.attributes("-alpha", 1.0)
+            tip.lift()
             self._tip = tip
         except Exception:
             self._tip = None
@@ -211,6 +260,194 @@ class Tooltip:
             except Exception:
                 pass
             self._tip = None
+
+    def hide(self):
+        self._hide()
+
+
+class TreeCellTooltip:
+    """仅在 Treeview 单元格文本被省略时显示完整内容。"""
+
+    def __init__(self, tree, delay: int = 320):
+        self.tree = tree
+        self.delay = delay
+        self._job = None
+        self._active = None
+        self._x_root = 0
+        self._y_root = 0
+        self._tip = Tooltip(tree, "", delay=delay, wraplength=520)
+        tree.bind("<Motion>", self._motion, add="+")
+        tree.bind("<Leave>", self._leave, add="+")
+
+    def _key_at(self, event):
+        row = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if not row or not col.startswith("#"):
+            return None
+        try:
+            idx = int(col[1:]) - 1
+        except Exception:
+            return None
+        return row, idx
+
+    def _cancel(self):
+        if self._job is not None:
+            try:
+                self.tree.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+
+    def _motion(self, event):
+        key = self._key_at(event)
+        if key == self._active:
+            self._x_root, self._y_root = event.x_root, event.y_root
+            return
+        self._cancel()
+        self._active = key
+        self._x_root, self._y_root = event.x_root, event.y_root
+        self._tip.hide()
+        if key not in getattr(self.tree, "_wf_truncated_cells", set()):
+            return
+        try:
+            self._job = self.tree.after(self.delay, self._show)
+        except Exception:
+            self._job = None
+
+    def _show(self):
+        self._job = None
+        key = self._active
+        if key not in getattr(self.tree, "_wf_truncated_cells", set()):
+            return
+        row, idx = key
+        full = getattr(self.tree, "_wf_full_values", {}).get(row)
+        if full is None or idx >= len(full):
+            return
+        self._tip.show_at(full[idx], self._x_root, self._y_root)
+
+    def _leave(self, _event=None):
+        self._cancel()
+        self._active = None
+        self._tip.hide()
+
+
+def _tree_measure_font(tree):
+    font = getattr(tree, "_wf_measure_font", None)
+    if font is not None:
+        return font
+    try:
+        spec = ttk.Style(tree).lookup("WF.Treeview", "font")
+        font = tkfont.Font(root=tree, font=spec)
+    except Exception:
+        font = tkfont.Font(root=tree, family=theme.FONT, size=theme.fs(10))
+    tree._wf_measure_font = font
+    return font
+
+
+def _ellipsize_tree_text(tree, col, text: str) -> str:
+    raw = str(text or "").replace("\r", " ").replace("\n", " ")
+    if not raw:
+        return raw
+    try:
+        available = max(1, int(tree.column(col, "width")) - 14)
+        font = _tree_measure_font(tree)
+        if font.measure(raw) <= available:
+            return raw
+        suffix = "..."
+        suffix_w = font.measure(suffix)
+        lo, hi = 0, len(raw)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(raw[:mid]) + suffix_w <= available:
+                lo = mid
+            else:
+                hi = mid - 1
+        return raw[:lo].rstrip() + suffix
+    except Exception:
+        return raw
+
+
+def refresh_tree_cell_text(tree) -> None:
+    full_values = getattr(tree, "_wf_full_values", None)
+    if full_values is None:
+        return
+    cols = tuple(tree["columns"])
+    truncated = set()
+    for iid, values in list(full_values.items()):
+        if not tree.exists(iid):
+            full_values.pop(iid, None)
+            continue
+        shown = []
+        for idx, value in enumerate(values[:len(cols)]):
+            text = _ellipsize_tree_text(tree, cols[idx], value)
+            shown.append(text)
+            if text != str(value):
+                truncated.add((iid, idx))
+        tree.item(iid, values=tuple(shown))
+    tree._wf_truncated_cells = truncated
+
+
+def insert_tree_row(tree, parent, index, **kwargs):
+    """插入 Treeview 行并保存完整原文，用于省略号与悬停提示。"""
+    if not hasattr(tree, "_wf_full_values"):
+        tree._wf_full_values = {}
+        tree._wf_truncated_cells = set()
+    values = tuple(str(v) for v in kwargs.pop("values", ()))
+    cols = tuple(tree["columns"])
+    shown = tuple(_ellipsize_tree_text(tree, cols[i], v) for i, v in enumerate(values[:len(cols)]))
+    kwargs["values"] = shown
+    iid = str(tree.insert(parent, index, **kwargs))
+    tree._wf_full_values[iid] = values
+    for idx, text in enumerate(shown):
+        if text != values[idx]:
+            tree._wf_truncated_cells.add((iid, idx))
+    return iid
+
+
+def clear_tree_cell_data(tree) -> None:
+    if hasattr(tree, "_wf_full_values"):
+        tree._wf_full_values.clear()
+    if hasattr(tree, "_wf_truncated_cells"):
+        tree._wf_truncated_cells.clear()
+    tip = getattr(tree, "_wf_cell_tooltip", None)
+    if tip is not None:
+        tip._tip.hide()
+
+
+def bind_tree_cell_overflow(tree, delay: int = 320) -> None:
+    """绑定 Treeview 自适应省略号、列宽变化刷新和单元格悬停提示。"""
+    if not hasattr(tree, "_wf_full_values"):
+        tree._wf_full_values = {}
+        tree._wf_truncated_cells = set()
+    if getattr(tree, "_wf_cell_overflow_bound", False):
+        return
+    tree._wf_cell_overflow_bound = True
+    tree._wf_cell_overflow_job = None
+
+    def schedule(_event=None):
+        if tree._wf_cell_overflow_job is not None:
+            return
+        try:
+            tree._wf_cell_overflow_job = tree.after_idle(refresh)
+        except Exception:
+            tree._wf_cell_overflow_job = None
+
+    def refresh():
+        tree._wf_cell_overflow_job = None
+        refresh_tree_cell_text(tree)
+
+    def on_release(event):
+        try:
+            if tree.identify_region(event.x, event.y) == "separator":
+                schedule()
+        except Exception:
+            pass
+
+    tree.bind("<Configure>", schedule, add="+")
+    tree.bind("<ButtonRelease-1>", on_release, add="+")
+    tree._wf_cell_tooltip = TreeCellTooltip(tree, delay=delay)
+
+
 
 
 class Card(ctk.CTkFrame):
