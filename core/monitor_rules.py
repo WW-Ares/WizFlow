@@ -18,6 +18,7 @@ DEFAULTS_RULE = {
     "enabled": True,
     "templates": [],
     "template_rect": [],
+    "region": [],
     "roi": [],
     "threshold": 0.85,
     "multiscale": False,
@@ -70,6 +71,28 @@ def _f(v, d=0.0):
         return float(v)
     except Exception:
         return d
+
+
+def valid_region(rect) -> bool:
+    try:
+        return (len(rect) >= 4 and int(rect[2]) > 0 and int(rect[3]) > 0)
+    except Exception:
+        return False
+
+
+def union_regions(regions) -> list[int]:
+    rects = []
+    for rect in regions or []:
+        if valid_region(rect):
+            x, y, w, h = [int(v) for v in rect[:4]]
+            rects.append((x, y, x + w, y + h))
+    if not rects:
+        return []
+    left = min(r[0] for r in rects)
+    top = min(r[1] for r in rects)
+    right = max(r[2] for r in rects)
+    bottom = max(r[3] for r in rects)
+    return [left, top, max(1, right - left), max(1, bottom - top)]
 
 
 DEFAULT_EXEC_POLICY = {
@@ -127,6 +150,8 @@ def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
         out["templates"] = [t] if t else []
     out.pop("template", None)
     out["template_rect"] = [_i(v) for v in (d.get("template_rect") or [])][:4]
+    rule_region = [_i(v) for v in (d.get("region") or [])][:4]
+    out["region"] = rule_region if valid_region(rule_region) else []
     out["roi"] = [_i(v) for v in (d.get("roi") or [])][:4]
     out["threshold"] = max(0.1, min(0.999, _f(d.get("threshold", 0.85), 0.85)))
     out["multiscale"] = bool(d.get("multiscale", False))
@@ -215,6 +240,26 @@ def normalize_monitor_group(d: dict, scope: str = "background",
         seen.add(nr["id"])
         rules.append(nr)
     out["rules"] = rules
+    group_region = list(out["region"])
+    migrated_regions = []
+    for rule in rules:
+        region = list(rule.get("region") or [])
+        if not valid_region(region):
+            roi = rule.get("roi") or []
+            if valid_region(group_region) and valid_region(roi):
+                region = [int(group_region[0]) + int(roi[0]),
+                          int(group_region[1]) + int(roi[1]),
+                          int(roi[2]), int(roi[3])]
+            elif valid_region(group_region):
+                region = list(group_region)
+            else:
+                region = []
+        rule["region"] = region
+        rule["roi"] = []
+        if valid_region(region):
+            migrated_regions.append(region)
+    if migrated_regions:
+        out["region"] = union_regions(migrated_regions)
     links = []
     by_id = {r["id"]: r for r in rules}
     for i, l in enumerate(d.get("links") or []):
@@ -247,13 +292,6 @@ def group_to_event(d: dict) -> dict:
     ev["type"] = "monitor_group"
     ev["delay"] = 0
     return ev
-
-
-def _abs_roi(region, roi):
-    x, y, w, h = [int(v) for v in region]
-    if len(roi) == 4 and roi[2] > 0 and roi[3] > 0:
-        return x + int(roi[0]), y + int(roi[1]), int(roi[2]), int(roi[3])
-    return x, y, w, h
 
 
 def rule_templates(rule: dict) -> list[str]:
@@ -290,17 +328,23 @@ def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0)) -> 
     if not tpls:
         return MatchResult()
     x, y, w, h = [int(v) for v in region]
-    roi = rule.get("roi") or []
-    if len(roi) == 4 and roi[2] > 0 and roi[3] > 0:
-        rx = max(0, int(roi[0]))
-        ry = max(0, int(roi[1]))
-        rw = min(int(roi[2]), max(1, frame.shape[1] - rx))
-        rh = min(int(roi[3]), max(1, frame.shape[0] - ry))
-        sub = frame[ry:ry + rh, rx:rx + rw]
-        base_x, base_y = x + rx + ox, y + ry + oy
+    rule_region = rule.get("region") or []
+    if valid_region(rule_region):
+        ax, ay, aw, ah = [int(v) for v in rule_region[:4]]
     else:
-        sub = frame
-        base_x, base_y = x + ox, y + oy
+        roi = rule.get("roi") or []
+        if len(roi) == 4 and roi[2] > 0 and roi[3] > 0:
+            ax, ay, aw, ah = x + int(roi[0]), y + int(roi[1]), int(roi[2]), int(roi[3])
+        else:
+            ax, ay, aw, ah = x, y, w, h
+    rx = max(0, ax - x)
+    ry = max(0, ay - y)
+    rw = min(aw, frame.shape[1] - rx)
+    rh = min(ah, frame.shape[0] - ry)
+    if rw <= 0 or rh <= 0:
+        return MatchResult()
+    sub = frame[ry:ry + rh, rx:rx + rw]
+    base_x, base_y = x + rx + ox, y + ry + oy
     best = MatchResult()
     for tpl in tpls:
         res = matcher.find(sub, tpl, rule["threshold"], rule["multiscale"])

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -1579,6 +1580,123 @@ def test_adaptive_poll_and_multiscale_defaults():
     return "adaptive backoff + multiscale default off ok"
 
 
+def test_monitor_steps_use_regions_sequentially():
+    class FakeEngine:
+        def __init__(self, _matcher):
+            pass
+        def run(self, ev, player, script_dir, stop_event, pause_event, on_status):
+            seen.append(("start", list(ev.get("region") or [])))
+            time.sleep(0.02)
+            seen.append(("end", list(ev.get("region") or [])))
+            return "ok"
+
+    original = player_mod.MonitorEngine
+    seen = []
+    done = []
+    player_mod.MonitorEngine = FakeEngine
+    try:
+        p = Player(TemplateMatcher(), lambda *_: None, done.append)
+        p.dry_run = True
+        events = [
+            {"type": "monitor_group", "region": [10, 20, 300, 200], "rules": [], "links": [],
+             "exec_policy": {"run_mode": "once", "timeout_ms": 1000, "on_timeout": "continue"}},
+            {"type": "monitor_group", "region": [500, 600, 400, 300], "rules": [], "links": [],
+             "exec_policy": {"run_mode": "once", "timeout_ms": 1000, "on_timeout": "continue"}},
+        ]
+        assert p.start(events, 1, 10.0, script_dir=".")
+        deadline = time.time() + 3
+        while p.running and time.time() < deadline:
+            time.sleep(0.01)
+    finally:
+        player_mod.MonitorEngine = original
+    assert seen == [
+        ("start", [10, 20, 300, 200]), ("end", [10, 20, 300, 200]),
+        ("start", [500, 600, 400, 300]), ("end", [500, 600, 400, 300]),
+    ], seen
+    assert done == ["finished"], done
+    return "monitor regions run sequentially"
+
+
+def test_monitor_action_nested_script_dispatch():
+    class FakePlayer:
+        def __init__(self):
+            self._stop = threading.Event()
+            self.calls = []
+        def _resolve_path(self, name):
+            return Path(name)
+        def _run_sub_script(self, sp, anchor=None, wait=True, shift_anchor=None):
+            self.calls.append((str(sp), anchor, wait, shift_anchor))
+            return True
+
+    from core.actions import ActionContext, execute_actions
+    from core.screen import MatchResult
+    p = FakePlayer()
+    ctx = ActionContext("rule", MatchResult(1.0, 100, 200, 20, 20),
+                        (0, 0, 300, 300), None, Path("."), {})
+    result = execute_actions(
+        p, [{"type": "script", "op": "run", "script": "D.json",
+             "wait": True, "anchor": [80, 180]}], ctx)
+    assert result == "ok", result
+    assert p.calls == [("D.json", (110, 210), True, (80, 180))], p.calls
+    return "nested script dispatch ok"
+
+
+def test_rule_regions_are_independent_and_compacted():
+    from core.monitor_rules import normalize_monitor_group
+
+    group = normalize_monitor_group({
+        "region": [0, 0, 1000, 800],
+        "rules": [
+            {"id": "a", "region": [10, 20, 100, 50], "templates": ["a.png"]},
+            {"id": "b", "region": [500, 600, 80, 70], "templates": ["b.png"]},
+        ],
+    })
+    assert group["region"] == [10, 20, 570, 650], group["region"]
+    assert group["rules"][0]["region"] == [10, 20, 100, 50]
+    assert group["rules"][1]["region"] == [500, 600, 80, 70]
+    assert group["rules"][0]["roi"] == []
+
+    legacy = normalize_monitor_group({
+        "region": [100, 200, 300, 200],
+        "rules": [{"id": "old", "roi": [10, 20, 50, 40], "templates": ["a.png"]}],
+    })
+    assert legacy["region"] == [110, 220, 50, 40], legacy["region"]
+    assert legacy["rules"][0]["region"] == [110, 220, 50, 40]
+    return "independent rule regions + legacy migration ok"
+
+
+def test_match_rule_uses_own_region_crop():
+    from core.monitor_rules import match_rule, normalize_rule
+    from core.screen import MatchResult
+
+    class FakeMatcher:
+        def __init__(self):
+            self.shapes = []
+
+        def find(self, frame, template, threshold, multiscale):
+            self.shapes.append(frame.shape)
+            return MatchResult(0.9, 2, 3, 10, 10)
+
+    matcher = FakeMatcher()
+    frame = np.zeros((200, 300, 3), np.uint8)
+    rule = normalize_rule({
+        "templates": ["x.png"], "region": [150, 250, 50, 40],
+        "threshold": 0.8, "multiscale": False,
+    })
+    res = match_rule(matcher, frame, [100, 200, 300, 200], rule)
+    assert matcher.shapes == [(40, 50, 3)], matcher.shapes
+    assert (res.x, res.y) == (152, 253), (res.x, res.y)
+    return "rule-local region crop ok"
+
+
+def test_mouse_click_modes_include_double_and_long_press():
+    from app.rules_window import CLICK_COUNTS, CLICK_MODES, TYPE_NAMES
+    assert TYPE_NAMES["click"] == "鼠标点击", TYPE_NAMES["click"]
+    assert CLICK_MODES == ("单击", "双击", "三击", "长按"), CLICK_MODES
+    assert CLICK_COUNTS == {"单击": 1, "双击": 2, "三击": 3}, CLICK_COUNTS
+    return "mouse click modes + long press ok"
+
+
 def test_native_label_pixel_font():
     from unittest.mock import patch
     import app.widgets as widgets
@@ -1617,6 +1735,11 @@ def main():
              test_execution_policy_defaults, test_hud_trace_format,
              test_control_char_key_names, test_script_node_recursion_guard,
              test_monitor_error_stops_player, test_adaptive_poll_and_multiscale_defaults,
+             test_monitor_steps_use_regions_sequentially,
+             test_monitor_action_nested_script_dispatch,
+             test_rule_regions_are_independent_and_compacted,
+             test_match_rule_uses_own_region_crop,
+             test_mouse_click_modes_include_double_and_long_press,
              test_native_label_pixel_font]
     failed = 0
     for fn in tests:

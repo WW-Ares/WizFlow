@@ -354,6 +354,9 @@ class Player:
             self._script_local.stack = stack
         return stack
 
+    def _current_script_dir(self) -> Path:
+        return Path(getattr(self._script_local, "script_dir", self._script_dir))
+
     def _run_sub_script(self, sp: Path, anchor=None, wait: bool = True,
                         shift_anchor=None) -> bool:
         try:
@@ -377,23 +380,29 @@ class Player:
             dx = int(anchor[0]) - int(shift_anchor[0])
             dy = int(anchor[1]) - int(shift_anchor[1])
             events = self._shift_events(events, dx, dy)
+        child_dir = Path(resolved).parent
+        previous_dir = self._current_script_dir()
         if not wait:
             stack_seed = list(stack) + [Path(resolved)]
 
             def worker():
                 self._script_local.stack = list(stack_seed)
+                self._script_local.script_dir = child_dir
                 try:
                     self._exec_events(events, anchor)
                 finally:
                     self._script_local.stack = []
+                    self._script_local.script_dir = previous_dir
 
             threading.Thread(target=worker, name="wizflow-subscript", daemon=True).start()
             return True
         stack.append(Path(resolved))
+        self._script_local.script_dir = child_dir
         self.on_status("运行子脚本: %s" % sp.name, self._progress)
         try:
             return self._exec_events(events, anchor)
         finally:
+            self._script_local.script_dir = previous_dir
             if stack:
                 stack.pop()
 
@@ -511,7 +520,7 @@ class Player:
             self._emit_trace("running", text)
 
         try:
-            result = engine.run(ev, self, self._script_dir, self._stop, self._paused,
+            result = engine.run(ev, self, self._current_script_dir(), self._stop, self._paused,
                                 monitor_status)
         except Exception as exc:
             log("多图标监控异常: %s | %s" % (exc, traceback.format_exc()), "ERROR")
@@ -550,7 +559,7 @@ class Player:
         p = Path(name)
         if p.is_absolute():
             return p if p.exists() else None
-        for base in (self._script_dir, ROOT):
+        for base in (self._current_script_dir(), ROOT):
             cand = base / p
             if cand.exists():
                 return cand

@@ -143,7 +143,14 @@ def _selftest() -> int:
 
         root = tk.Tk()
         root.title("WizFlowSelfTestCap")
-        root.geometry("600x400+140+140")
+        import mss
+        with mss.MSS() as sct:
+            mon = sct.monitors[2] if len(sct.monitors) > 2 else sct.monitors[1]
+        ww = min(600, int(mon["width"]))
+        wh = min(400, int(mon["height"]))
+        wx = int(mon["left"]) + max(0, (int(mon["width"]) - ww) // 2)
+        wy = int(mon["top"]) + max(0, (int(mon["height"]) - wh) // 2)
+        root.geometry("%dx%d+%d+%d" % (ww, wh, wx, wy))
         cv = tk.Canvas(root, bg="#101820", highlightthickness=0)
         cv.pack(fill="both", expand=True)
         cv.create_rectangle(40, 40, 100, 80, fill="#00ff00", outline="")

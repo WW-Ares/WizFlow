@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 import customtkinter as ctk
 
-from config import ICONS_DIR, SCRIPTS_DIR
+from config import ICONS_DIR, ROOT, SCRIPTS_DIR
 from core.hotkeys import parse_hotkey
 from core.keynames import normalize_key_name
 from core.script import list_scripts
@@ -20,8 +21,9 @@ from .point_picker import PointPicker
 from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
 from .action_list import ActionList
-from core.screen import grab, to_ctk_image, load_image
-from .widgets import AutoScrollFrame, label, native_label
+from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
+                         to_ctk_image)
+from .widgets import AutoScrollFrame, Tooltip, center_window, label, native_label
 from .window_icon import apply_window_icon
 
 KIND_CLICK = "鼠标点击"
@@ -165,6 +167,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.scroll.pack(fill="both", expand=True, padx=18, pady=6)
         self.body = self.scroll.inner
         self._rebuild()
+        self.after(100, lambda: center_window(self))
         self.after(120, self._focus)
 
     # ------------------------------------------------------------ helpers
@@ -477,6 +480,8 @@ class EventEditorDialog(ctk.CTkToplevel):
 
     def _build_monitor(self):
         ev = self.event
+        first_rule = (ev.get("rules") or [{}])[0] if isinstance(ev.get("rules"), list) else {}
+        self._template_rect = list(first_rule.get("template_rect") or [])
         self.vars["name"] = tk.StringVar(value=str(ev.get("name", "监控1")))
 
         def txt(master, content, size=9, color=theme.MUTED, **kwargs):
@@ -566,12 +571,18 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
         self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
         txt(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
-        first_rule = (ev.get("rules") or [{}])[0] if isinstance(ev.get("rules"), list) else {}
         ms_value = first_rule.get("multiscale", ev.get("multiscale", False))
         self.multiscale_var = tk.BooleanVar(value=bool(ms_value))
-        ctk.CTkCheckBox(match_row, text="允许图标尺寸变化", variable=self.multiscale_var,
-                        font=(theme.FONT, theme.fs(9))).pack(side="left", padx=(14, 0))
-        txt(match_row, "固定尺寸更省 CPU", 9, theme.MUTED).pack(side="left", padx=(6, 0))
+        ms_check = ctk.CTkCheckBox(match_row, text="允许图标尺寸变化",
+                                   variable=self.multiscale_var,
+                                   font=(theme.FONT, theme.fs(9)))
+        ms_check.pack(side="left", padx=(14, 0))
+        Tooltip(ms_check, "默认关闭；固定尺寸更省 CPU。图标可能随窗口缩放或 DPI 变化时再开启")
+        ctk.CTkButton(
+            match_row, text="匹配测试", width=90, height=28,
+            fg_color=theme.PURPLE, text_color="white",
+            font=(theme.FONT, theme.fs(9), "bold"),
+            command=self._test_monitor_match).pack(side="left", padx=(12, 0))
 
         run_row = line(5, "运行设置")
         self.run_mode_var = tk.StringVar(value="完成当前步骤")
@@ -667,20 +678,62 @@ class EventEditorDialog(ctk.CTkToplevel):
             root = root.winfo_toplevel() if root is not None else None
         except Exception:
             root = None
+        root_state = "normal"
+        try:
+            if root is not None:
+                root.update_idletasks()
+                root_state = str(root.state())
+        except Exception:
+            pass
 
         try:
             self.grab_release()
         except Exception:
             pass
         self.update_idletasks()
-        # 主窗口保持可见，只隐藏编辑窗口；全屏遮罩本身会拦截鼠标。
-        self.withdraw()
+
+        def hide_windows():
+            # 框选期间主程序与编辑窗口都隐藏，避免任何程序窗口遮挡屏幕。
+            try:
+                self.withdraw()
+            except Exception:
+                pass
+            try:
+                if root is not None:
+                    root.withdraw()
+            except Exception:
+                pass
 
         def restore():
             if not self.winfo_exists():
+                self._region_picker_active = False
                 return
             try:
+                if root is not None:
+                    root.deiconify()
+                    if root_state == "zoomed":
+                        root.state("zoomed")
+                    root.lift()
+            except Exception:
+                pass
+            try:
                 self.state("normal")
+                self.deiconify()
+                self.lift()
+                self.focus_force()
+            except Exception:
+                pass
+            # 延迟后再抓取一次，避免 Toplevel 在 root 映射过程中丢失。
+            self.after(80, finish_restore)
+
+        def finish_restore():
+            if not self.winfo_exists():
+                self._region_picker_active = False
+                return
+            try:
+                if root is not None:
+                    root.deiconify()
+                    root.lift()
             except Exception:
                 pass
             try:
@@ -694,10 +747,10 @@ class EventEditorDialog(ctk.CTkToplevel):
 
         def done(rect, capture=False):
             self._set_monitor_region(rect)
-            self.after(80, restore)
+            self.after(40, restore)
 
         def cancelled():
-            self.after(80, restore)
+            self.after(40, restore)
 
         def open_picker():
             try:
@@ -705,7 +758,8 @@ class EventEditorDialog(ctk.CTkToplevel):
             except Exception:
                 restore()
 
-        self.after(80, open_picker)
+        self.after(40, hide_windows)
+        self.after(120, open_picker)
 
     def _set_preview_image(self, widget, ref_attr, image):
         # CTkLabel.configure 会先处理 text、后处理 image。先换图并保留新引用，
@@ -768,6 +822,55 @@ class EventEditorDialog(ctk.CTkToplevel):
             self._clear_preview_image(
                 self.tpl_thumb_label, "_tpl_thumb_img", "图标读取失败")
 
+    def _current_monitor_template(self):
+        tpl = str(self._tpl_path or "")
+        try:
+            shown = self.vars["template"].get()
+        except Exception:
+            shown = ""
+        if shown and shown != "（未选择）" and Path(shown).name != Path(tpl).name:
+            tpl = "icons/%s" % shown
+        return tpl
+
+    def _test_monitor_match(self):
+        region = self._monitor_region()
+        if not region:
+            self._warn("请先框选监控区域")
+            return
+        tpl = self._current_monitor_template()
+        if not tpl:
+            self._warn("请先选择或圈选匹配图标")
+            return
+        template = resolve_image_path(tpl, (ROOT,))
+        if not Path(template).is_file():
+            self._warn("图标文件不存在：%s" % tpl)
+            return
+        try:
+            threshold = max(0.05, min(0.999, float(self.vars["threshold"].get())))
+        except Exception:
+            self._warn("匹配阈值必须是数字")
+            return
+        try:
+            frame = grab(tuple(region))
+            if frame is None or frame.size == 0:
+                raise ValueError("抓到空画面")
+            started = time.perf_counter()
+            res = TemplateMatcher().find(frame, template, threshold,
+                                         bool(self.multiscale_var.get()))
+            cost_ms = (time.perf_counter() - started) * 1000.0
+        except Exception as exc:
+            self._warn("匹配测试失败：%s" % exc)
+            return
+        matched = res.score >= threshold
+        lines = [
+            "结果：%s" % ("命中" if matched else "未命中"),
+            "匹配度：%.3f" % res.score,
+            "阈值：%.3f" % threshold,
+            "位置：X=%d  Y=%d  宽=%d  高=%d" % (res.x, res.y, res.w, res.h),
+            "耗时：%.1f ms" % cost_ms,
+        ]
+        messagebox.showinfo("等待图像 · 匹配测试", "\n".join(lines), parent=self)
+
     def _capture_monitor_template(self):
         region = self._monitor_region()
         if not region:
@@ -785,9 +888,13 @@ class EventEditorDialog(ctk.CTkToplevel):
         name = "icon_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
         def on_save(path, crop_rect=None):
-            self._tpl_path = "icons/%s" % Path(path).name
-            self.vars["template"].set(Path(path).name)
+            filename = Path(path).name
+            self._tpl_path = "icons/%s" % filename
             self._monitor_names = [p.name for p in sorted(ICONS_DIR.glob("*.png"))]
+            if hasattr(self, "template_menu"):
+                self.template_menu.configure(values=["（未选择）"] + self._monitor_names)
+            self.vars["template"].set(filename)
+            self._template_rect = list(crop_rect or [])
             self._refresh_tpl_thumb()
 
         IconCropDialog(self, frame, region, name, default_crop=None, on_save=on_save)
@@ -797,6 +904,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             self._tpl_path = ""
         else:
             self._tpl_path = "icons/%s" % name
+        self._template_rect = []
         self._refresh_tpl_thumb()
 
     def _browse_template(self):
@@ -806,6 +914,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         if path:
             self._tpl_path = path
             self.vars["template"].set(Path(path).name)
+            self._template_rect = []
             self._refresh_tpl_thumb()
 
     def _build_group(self):
@@ -987,10 +1096,7 @@ class EventEditorDialog(ctk.CTkToplevel):
 
         if kind == KIND_MONITOR:
             name = self.vars["name"].get().strip() or "监控1"
-            tpl = self._tpl_path
-            shown = self.vars["template"].get()
-            if shown and shown != "（未选择）" and Path(shown).name != Path(tpl or "").name:
-                tpl = "icons/%s" % shown
+            tpl = self._current_monitor_template()
             if not tpl:
                 self._warn("请选择图标")
                 return None
@@ -1025,7 +1131,7 @@ class EventEditorDialog(ctk.CTkToplevel):
                 "timeout_actions": on_miss,
                 "rules": [{
                     "id": "r1", "name": name, "enabled": True,
-                    "templates": [tpl], "template_rect": [], "roi": [],
+                    "templates": [tpl], "template_rect": list(getattr(self, "_template_rect", [])), "roi": [],
                     "threshold": round(thr, 3),
                     "multiscale": bool(self.multiscale_var.get()), "priority": 50,
                     "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,

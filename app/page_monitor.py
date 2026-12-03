@@ -27,7 +27,7 @@ from core.log import log
 from core.monitor import LiveMonitor, MonitorProfile, ProbeResult, annotate, crop_match, probe
 from core.monitor_rules import (DEFAULT_EXEC_POLICY, apply_exec_policy,
                                  group_to_event, match_rule, normalize_monitor_group,
-                                 resolve_rule_templates)
+                                 resolve_rule_templates, valid_region)
 from core.screen import grab, load_image, resolve_image_path, to_ctk_image
 from core.script import list_scripts, new_script_path
 from .region_picker import RegionPicker
@@ -1045,14 +1045,34 @@ class MonitorPageMixin:
                 return False
         return True
 
+    def _rule_capture_context(self):
+        mode = self._capture_mode()
+        if mode == "screen":
+            return "screen", (0, 0), None
+        p = self.monitor_profile
+        hwnd = find_window(int(p.window_hwnd or 0), p.window_title,
+                           p.window_class, p.window_process)
+        if not hwnd:
+            self._toast("请先选择抓屏窗口", "warn")
+            return None
+        client = client_rect_screen(hwnd)
+        if client is None:
+            self._toast("窗口客户区无效，请重新选择窗口", "warn")
+            return None
+        return mode, (int(client[0]), int(client[1])), (int(client[2]), int(client[3]))
+
     def _new_rule(self):
-        if not self._ensure_region_shot():
+        context = self._rule_capture_context()
+        if context is None:
             return
+        capture_mode, window_origin, window_size = context
         from .rules_window import RuleDialog
         RuleDialog(self, None, links=self.multi_group.get("links") or [],
-                   region_shot=self.region_shot, region=self.monitor_profile.region,
+                   region=self.multi_group.get("region") or self.monitor_profile.region,
                    default_name="规则%d" % (len(self._rules()) + 1),
-                   on_save=self._append_rule, on_template_saved=self._refresh_icons)
+                   on_save=self._append_rule, on_template_saved=self._refresh_icons,
+                   capture_mode=capture_mode, window_origin=window_origin,
+                   window_size=window_size)
 
     def _append_rule(self, rule):
         g = normalize_monitor_group(self.multi_group)
@@ -1064,8 +1084,10 @@ class MonitorPageMixin:
         rule = next((r for r in self._rules() if str(r.get("id")) == rid), None)
         if rule is None:
             return
-        if not self._ensure_region_shot():
+        context = self._rule_capture_context()
+        if context is None:
             return
+        capture_mode, window_origin, window_size = context
         from .rules_window import RuleDialog
         def save(new):
             g = normalize_monitor_group(self.multi_group)
@@ -1073,8 +1095,10 @@ class MonitorPageMixin:
             self._save_multi_group(g)
             self._toast("规则已保存：%s" % new.get("name"), "ok")
         RuleDialog(self, rule, links=self.multi_group.get("links") or [],
-                   region_shot=self.region_shot, region=self.monitor_profile.region,
-                   on_save=save, on_template_saved=self._refresh_icons)
+                   region=self.multi_group.get("region") or self.monitor_profile.region,
+                   on_save=save, on_template_saved=self._refresh_icons,
+                   capture_mode=capture_mode, window_origin=window_origin,
+                   window_size=window_size)
 
     def _delete_rule(self, rid: str):
         rule = next((r for r in self._rules() if str(r.get("id")) == rid), None)
@@ -1230,18 +1254,19 @@ class MonitorPageMixin:
             self._toast("已导入 %d 条规则" % len(rules), "ok")
 
     def _test_all_rules(self):
-        region = self.monitor_profile.region
-        if len(region) != 4 or region[2] <= 0 or region[3] <= 0:
-            self._toast("请先框选监控场景区域", "warn")
+        group = normalize_monitor_group(self.multi_group)
+        region = group.get("region") or []
+        if not valid_region(region):
+            self._toast("监控规则还没有有效选区", "warn")
             return
         source = None
         try:
-            source = make_source(self.multi_group)
+            source = make_source(group)
             origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
             frame = source.grab(region)
             from core.monitor_rules import match_rule
             results = []
-            for rule in self._rules():
+            for rule in group.get("rules", []):
                 name = str(rule.get("name", "规则"))
                 templates = rule.get("templates") or rule.get("template")
                 if not templates:
@@ -1488,7 +1513,10 @@ class MonitorPageMixin:
     def _save_multi_group(self, group, silent: bool = False):
         g = normalize_monitor_group(group)
         p = self.monitor_profile
-        g["region"] = list(p.region)
+        if g.get("rules") and valid_region(g.get("region")):
+            p.region = list(g["region"])
+        else:
+            g["region"] = list(p.region)
         g["capture_mode"] = p.capture_mode
         g["window_title"] = p.window_title
         g["window_class"] = p.window_class

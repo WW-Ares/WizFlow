@@ -11,10 +11,12 @@ from . import theme
 
 
 class RegionPicker(tk.Toplevel):
-    def __init__(self, master, rect=None, on_confirm=None, on_cancel=None):
+    def __init__(self, master, rect=None, on_confirm=None, on_cancel=None,
+                 allow_full=True):
         super().__init__(master)
         self.on_confirm = on_confirm
         self.on_cancel = on_cancel
+        self.allow_full = bool(allow_full)
         self.vx, self.vy, self.vw, self.vh = virtual_screen_rect()
 
         # 只让遮罩透明，HUD 是单独窗口，保持 100% 不透明
@@ -83,7 +85,8 @@ class RegionPicker(tk.Toplevel):
 
         btn("确定 (Enter)", lambda: self.confirm(False), "#2563eb", width=11)
         btn("取消 (Esc)", self.cancel, "#334155", width=10)
-        btn("全屏", self._full, "#1e293b", width=6)
+        if self.allow_full:
+            btn("全屏", self._full, "#1e293b", width=6)
 
 
         self.hud.bind("<Escape>", lambda _e: self.cancel())

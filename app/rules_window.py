@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
@@ -11,22 +12,23 @@ from PIL import Image
 
 from config import ICONS_DIR, ROOT
 from core.actions import action_summary
+from core.capture import client_rect_screen, find_window, make_source
 from core.monitor_rules import (exec_policy_from_group, match_rule,
                                 normalize_exec_policy, normalize_link,
                                 normalize_monitor_group, normalize_rule,
-                                resolve_rule_templates)
+                                resolve_rule_templates, valid_region)
 from core.script import list_scripts
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from . import theme
 from .icon_crop_dialog import IconCropDialog
 from .point_picker import PointPicker
-from .area_select_dialog import AreaSelectDialog
+from .region_picker import RegionPicker
 from .window_icon import apply_window_icon
 from .widgets import AutoScrollFrame, Card, CleanToplevel, Tooltip, center_window, entry, label
 
 ACTION_TYPES = [
-    ("click", "单击 / 双击 / 长按"),
+    ("click", "鼠标点击"),
     ("wheel", "滚轮滚动"),
     ("key", "按键"),
     ("script", "运行脚本"),
@@ -38,6 +40,8 @@ ACTION_TYPES = [
     ("stop", "停止"),
 ]
 TYPE_NAMES = dict(ACTION_TYPES)
+CLICK_MODES = ("单击", "双击", "三击", "长按")
+CLICK_COUNTS = {"单击": 1, "双击": 2, "三击": 3}
 MATCH_DISP = {"任意匹配": "any", "按优先级": "priority", "全部满足": "all", "顺序满足": "sequence"}
 MATCH_REV = {v: k for k, v in MATCH_DISP.items()}
 LINK_DISP = {"互斥（只执行最高优先级）": "exclusive", "全部同帧命中": "all", "按顺序等待": "sequence"}
@@ -64,7 +68,6 @@ FIELD_TIPS = {
     "interval_ms": "多次执行之间的间隔（ms）",
     "amount": "滚轮滚动格数",
     "delay_ms": "动作前延迟（ms）",
-    "clicks": "单个点击动作的点击次数；是否继续监控由运行模式决定",
     "ms": "等待时长（ms）",
     "text": "要输入或通知的文本",
     "anchor_x": "脚本锚点 X 坐标",
@@ -86,7 +89,10 @@ class ActionDialog(ctk.CTkToplevel):
         self.transient(master)
         apply_window_icon(self)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
-        self.type_var = tk.StringVar(value=TYPE_NAMES.get(str(self.action.get("type", "click")), "单击 / 双击 / 长按"))
+        initial_type = str(self.action.get("type", "click") or "click").lower()
+        if initial_type == "long_press":
+            initial_type = "click"
+        self.type_var = tk.StringVar(value=TYPE_NAMES.get(initial_type, "鼠标点击"))
         self.vars = {}
         self._build()
         self.update_idletasks()
@@ -174,9 +180,16 @@ class ActionDialog(ctk.CTkToplevel):
         if t == "click":
             self._combo("button", "鼠标键", list(BTN_DISP.keys()),
                         BTN_REV.get(a.get("button", "left"), "左键"))
-            self._field("clicks", "点击次数", a.get("clicks", 1), 80)
-            self._field("interval_ms", "双击间隔(ms)", a.get("interval_ms", 70), 80)
-            self._field("hold_ms", "按住时长(ms)", a.get("hold_ms", 40), 80)
+            clicks = max(1, int(a.get("clicks", 1) or 1))
+            click_mode = {1: "单击", 2: "双击"}.get(clicks, "三击")
+            is_long_press = str(a.get("type", "")).lower() == "long_press"
+            if is_long_press:
+                click_mode = "长按"
+            self._combo("click_mode", "操作方式", list(CLICK_MODES), click_mode,
+                        command=self._on_click_mode_change)
+            self._field("interval_ms", "点击间隔(ms)", a.get("interval_ms", 70), 80)
+            self._field("hold_ms", "按住时长(ms)",
+                        a.get("hold_ms", 1000 if is_long_press else 40), 80)
             self._position_fields(a)
             self._random_fields(a)
         elif t == "long_press":
@@ -348,6 +361,20 @@ class ActionDialog(ctk.CTkToplevel):
         return {"random_x": abs(int(float(self._v("random_x", 0) or 0))),
                 "random_y": abs(int(float(self._v("random_y", 0) or 0)))}
 
+    def _on_click_mode_change(self, value):
+        hold = self.vars.get("hold_ms")
+        if hold is None:
+            return
+        try:
+            current = float(hold.get() or 0)
+        except Exception:
+            current = 0
+        if value == "长按":
+            if current <= 100:
+                hold.set("1000")
+        elif current >= 500:
+            hold.set("40")
+
     def _v(self, key, default=""):
         v = self.vars.get(key)
         if v is None:
@@ -363,9 +390,14 @@ class ActionDialog(ctk.CTkToplevel):
         if t in ("click", "long_press", "drag"):
             out["button"] = BTN_DISP.get(self._v("button", "左键"), "left")
         if t == "click":
-            out["clicks"] = int(float(self._v("clicks", 1) or 1))
-            out["interval_ms"] = int(float(self._v("interval_ms", 70) or 70))
-            out["hold_ms"] = int(float(self._v("hold_ms", 40) or 40))
+            click_mode = self._v("click_mode", "单击")
+            if click_mode == "长按":
+                out["type"] = "long_press"
+                out["hold_ms"] = int(float(self._v("hold_ms", 1000) or 1000))
+            else:
+                out["clicks"] = CLICK_COUNTS.get(click_mode, 1)
+                out["interval_ms"] = int(float(self._v("interval_ms", 70) or 70))
+                out["hold_ms"] = int(float(self._v("hold_ms", 40) or 40))
             out.update(self._pos_dict())
             out.update(self._random_dict())
         elif t == "long_press":
@@ -526,7 +558,8 @@ class ActionDialog(ctk.CTkToplevel):
 class RuleDialog(CleanToplevel):
     def __init__(self, master, rule=None, links=None, region_shot=None, region=None,
                  default_name="规则", on_save=None, on_template_saved=None,
-                 scope="background"):
+                 scope="background", capture_mode="screen", window_origin=(0, 0),
+                 window_size=None):
         super().__init__(master)
         self.scope = "node" if scope == "node" else "background"
         self.on_save = on_save
@@ -535,8 +568,23 @@ class RuleDialog(CleanToplevel):
         if not rule:
             self.rule["name"] = default_name
         self.links = links or []
-        self.region_shot = region_shot
-        self.region = region or [0, 0, 0, 0]
+        self.capture_mode = "screen" if str(capture_mode).lower() == "screen" else str(capture_mode)
+        self.window_origin = (int(window_origin[0]), int(window_origin[1]))
+        self.window_size = tuple(int(v) for v in window_size) if window_size else None
+        base_region = list(region or [0, 0, 0, 0])
+        rule_region = list(self.rule.get("region") or [])
+        if not valid_region(rule_region):
+            roi = self.rule.get("roi") or []
+            if valid_region(base_region) and valid_region(roi):
+                rule_region = [int(base_region[0]) + int(roi[0]),
+                               int(base_region[1]) + int(roi[1]),
+                               int(roi[2]), int(roi[3])]
+            else:
+                rule_region = []
+        self.rule_region = rule_region
+        # 规则改为独立选区后，旧的整体截图不能可靠对应新选区，按需重新抓取。
+        self.region_shot = None
+        self.region = base_region
         self.templates = [str(x) for x in (self.rule.get("templates") or []) if str(x)]
         if not self.templates and self.rule.get("template"):
             self.templates = [str(self.rule["template"])]
@@ -660,25 +708,27 @@ class RuleDialog(CleanToplevel):
             yield_cb.pack(side="left", padx=(6, 0))
             Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
 
-        label(grid, "二级监控范围", 9, theme.MUTED).grid(
+        label(grid, "监控区域", 9, theme.MUTED).grid(
             row=4, column=0, sticky="w", pady=(4, 2))
-        self.roi = list(self.rule.get("roi") or [0, 0, 0, 0])
-        roi_btn = ctk.CTkFrame(grid, fg_color="transparent")
-        roi_btn.grid(row=4, column=1, columnspan=5, sticky="w", padx=(6, 0), pady=(4, 2))
-        self.btn_roi_all = ctk.CTkButton(roi_btn, text="整个监控区域", width=118, height=28,
-                                         fg_color=theme.ACCENT, text_color="#04121f",
-                                         hover_color="#0ea5e9", font=(theme.FONT, theme.fs(9)),
-                                         command=self._clear_roi)
-        self.btn_roi_all.pack(side="left")
-        Tooltip(self.btn_roi_all, "默认：在整个监控区域内搜索")
-        self.btn_roi_pick = ctk.CTkButton(roi_btn, text="框选二级范围", width=118, height=28,
-                                          fg_color="transparent", text_color=theme.TEXT,
-                                          hover_color=theme.CARD2, font=(theme.FONT, theme.fs(9)),
-                                          command=self._select_roi)
-        self.btn_roi_pick.pack(side="left", padx=8)
-        Tooltip(self.btn_roi_pick, "只在框选的二级范围内搜索")
-        label(roi_btn, "大区域建议框选二级范围", 9, theme.MUTED).pack(side="left", padx=(10, 0))
-        self._refresh_roi_label()
+        region_box = ctk.CTkFrame(grid, fg_color="transparent")
+        region_box.grid(row=4, column=1, columnspan=5, sticky="w",
+                        padx=(6, 0), pady=(4, 2))
+        self.region_vars = {}
+        for key, text in (("rx", "X"), ("ry", "Y"), ("rw", "宽"), ("rh", "高")):
+            label(region_box, text, 9, theme.MUTED).pack(side="left", padx=(0, 3))
+            var = tk.StringVar(value="")
+            self.region_vars[key] = var
+            entry(region_box, width=58, textvariable=var).pack(side="left", padx=(0, 8))
+        self.btn_pick_region = ctk.CTkButton(
+            region_box, text="框选本监控区域", width=132, height=28,
+            fg_color=theme.ACCENT, text_color="#04121f", hover_color=theme.ACCENT2,
+            font=(theme.FONT, theme.fs(9)), command=self._select_region)
+        self.btn_pick_region.pack(side="left")
+        Tooltip(self.btn_pick_region,
+                "直接框选这条监控规则自己的区域")
+        label(region_box, "每条规则独立选区", 9, theme.MUTED).pack(
+            side="left", padx=(10, 0))
+        self._refresh_region_fields()
 
         icon_row = ctk.CTkFrame(top, fg_color="transparent")
         icon_row.pack(fill="x", padx=14, pady=(0, 6))
@@ -753,34 +803,151 @@ class RuleDialog(CleanToplevel):
             except Exception:
                 pass
 
-    def _refresh_roi_label(self):
-        roi = self.roi or [0, 0, 0, 0]
-        custom = len(roi) == 4 and roi[2] > 0 and roi[3] > 0
+    def _region_to_screen(self, region):
+        if not valid_region(region):
+            return []
+        ox, oy = self.window_origin
+        return [ox + int(region[0]), oy + int(region[1]),
+                int(region[2]), int(region[3])]
+
+    def _clamp_region(self, region):
+        if not valid_region(region):
+            return []
+        x, y, w, h = [int(v) for v in region[:4]]
+        if self.window_size:
+            win_w, win_h = self.window_size
+            if x >= win_w or y >= win_h or x + w <= 0 or y + h <= 0:
+                return []
+            x = max(0, x)
+            y = max(0, y)
+            w = min(w, win_w - x)
+            h = min(h, win_h - y)
+        if w <= 0 or h <= 0:
+            return []
+        return [x, y, w, h]
+
+    def _region_from_fields(self):
         try:
-            self.btn_roi_all.configure(
-                fg_color=theme.ACCENT if not custom else "transparent",
-                text_color="#04121f" if not custom else theme.TEXT,
-                hover_color="#0ea5e9" if not custom else theme.CARD2)
-            self.btn_roi_pick.configure(
-                fg_color=theme.ACCENT if custom else "transparent",
-                text_color="#04121f" if custom else theme.TEXT,
-                hover_color="#0ea5e9" if custom else theme.CARD2)
+            sx = int(float(self.region_vars["rx"].get()))
+            sy = int(float(self.region_vars["ry"].get()))
+            w = int(float(self.region_vars["rw"].get()))
+            h = int(float(self.region_vars["rh"].get()))
+        except Exception:
+            return []
+        ox, oy = self.window_origin
+        return self._clamp_region([sx - ox, sy - oy, w, h])
+
+    def _refresh_region_fields(self):
+        screen = self._region_to_screen(self.rule_region)
+        values = (screen[0], screen[1], screen[2], screen[3]) if screen else ("", "", "", "")
+        for key, value in zip(("rx", "ry", "rw", "rh"), values):
+            try:
+                self.region_vars[key].set(str(value))
+            except Exception:
+                pass
+
+    def _capture_region_shot(self, region):
+        screen = self._region_to_screen(region)
+        if not valid_region(screen):
+            self.region_shot = None
+            return False
+        try:
+            self.region_shot = grab(tuple(screen))
+            return True
+        except Exception as exc:
+            self.region_shot = None
+            messagebox.showwarning("抓取监控区域", "抓取选区画面失败：%s" % exc)
+            return False
+
+    def _select_region(self):
+        initial = self._region_to_screen(self.rule_region) or None
+        editor = self.master
+        try:
+            root = editor.winfo_toplevel()
+        except Exception:
+            root = editor
+        root_state = "normal"
+        try:
+            root.update_idletasks()
+            root_state = str(root.state())
+        except Exception:
+            pass
+        try:
+            self.grab_release()
         except Exception:
             pass
 
-    def _select_roi(self):
-        if self.region_shot is None:
-            messagebox.showwarning("二级监控范围", "请先在主界面框选监控区域")
-            return
-        AreaSelectDialog(self, self.region_shot, self.region, self.roi, on_select=self._on_roi)
+        def hide_windows():
+            for win in (self, editor, root):
+                try:
+                    if win is not None and win.winfo_exists():
+                        win.withdraw()
+                except Exception:
+                    pass
 
-    def _on_roi(self, roi):
-        self.roi = list(roi)
-        self._refresh_roi_label()
+        def restore():
+            try:
+                root.deiconify()
+                if root_state == "zoomed":
+                    root.state("zoomed")
+                root.lift()
+            except Exception:
+                pass
+            for win in (editor, self):
+                try:
+                    if win is not None and win.winfo_exists():
+                        win.deiconify()
+                        win.lift()
+                except Exception:
+                    pass
+            try:
+                self.focus_force()
+                self.grab_set()
+            except Exception:
+                pass
+            self.after(80, finish_restore)
 
-    def _clear_roi(self):
-        self.roi = [0, 0, 0, 0]
-        self._refresh_roi_label()
+        def finish_restore():
+            try:
+                root.deiconify()
+                root.lift()
+            except Exception:
+                pass
+            for win in (editor, self):
+                try:
+                    if win is not None and win.winfo_exists():
+                        win.deiconify()
+                        win.lift()
+                except Exception:
+                    pass
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+
+        def done(rect, _capture=False):
+            ox, oy = self.window_origin
+            region = self._clamp_region([int(rect[0]) - ox, int(rect[1]) - oy,
+                                         int(rect[2]), int(rect[3])])
+            if valid_region(region):
+                self.rule_region = region
+                self.template_rect = []
+                self._capture_region_shot(region)
+                self._refresh_region_fields()
+            self.after(40, restore)
+
+        def cancelled():
+            self.after(40, restore)
+
+        def open_picker():
+            try:
+                RegionPicker(root, rect=initial, on_confirm=done,
+                             on_cancel=cancelled, allow_full=False)
+            except Exception:
+                restore()
+
+        self.after(40, hide_windows)
+        self.after(120, open_picker)
 
     def _pick_from_library(self):
         IconPickerDialog(self, on_pick=self._on_library_pick)
@@ -791,10 +958,16 @@ class RuleDialog(CleanToplevel):
         self._refresh_templates()
 
     def _crop_icon(self):
-        if self.region_shot is None:
+        region = self._region_from_fields()
+        if not valid_region(region):
+            messagebox.showwarning("监控区域", "请先框选本条规则的监控区域")
+            return
+        self.rule_region = region
+        self._refresh_region_fields()
+        if self.region_shot is None and not self._capture_region_shot(region):
             return
         default = "icon_%s_%d" % (self.rule.get("id", "1"), len(self.templates) + 1)
-        IconCropDialog(self, self.region_shot, self.region, default,
+        IconCropDialog(self, self.region_shot, self._region_to_screen(region), default,
                        default_crop=self.template_rect or None, on_save=self._on_crop)
 
     def _on_crop(self, path, rect):
@@ -1019,9 +1192,9 @@ class RuleDialog(CleanToplevel):
                 issues.append("阈值低于 0.60，可能误判")
         except Exception:
             pass
-        roi = self.roi
-        if len(roi) == 4 and roi[2] > 0 and (roi[0] < 0 or roi[1] < 0):
-            issues.append("二级范围坐标不能为负")
+        region = self._region_from_fields()
+        if not valid_region(region):
+            issues.append("请先框选本监控区域")
         action_groups = [("命中动作", self.actions), ("消失动作", self.miss_actions)]
         for title, acts in action_groups:
             for a in acts:
@@ -1048,7 +1221,11 @@ class RuleDialog(CleanToplevel):
         r["enabled"] = bool(self.enabled_var.get())
         r["templates"] = list(self.templates)
         r["template_rect"] = list(self.template_rect)
-        r["roi"] = list(self.roi)
+        region = self._region_from_fields()
+        if valid_region(region):
+            self.rule_region = region
+        r["region"] = list(self.rule_region)
+        r["roi"] = []
         r["actions"] = list(self.actions)
         r["miss_actions"] = list(self.miss_actions)
         r["fires_per_absence"] = max(0, int(float(self.miss_fires_var.get() or 0)))
@@ -1219,9 +1396,17 @@ class RulesEditorBase(CleanToplevel):
         label(grid, "监控步骤名" if self.mode == "node" else "规则库名", 10, theme.MUTED).grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar(value=self.group.get("name", "监控组"))
         entry(grid, width=150, textvariable=self.name_var).grid(row=0, column=1, sticky="ew", padx=6)
-        label(grid, "区域", 10, theme.MUTED).grid(row=0, column=2, sticky="w", padx=(10, 0))
+        label(grid, "独立区域" if self.mode == "node" else "区域",
+              10, theme.MUTED).grid(row=0, column=2, sticky="w", padx=(10, 0))
         self.region_label = label(grid, "X=%d Y=%d W=%d H=%d" % tuple(self.region), 9, theme.TEXT)
-        self.region_label.grid(row=0, column=3, columnspan=2, sticky="w")
+        self.region_label.grid(row=0, column=3,
+                               columnspan=1 if self.mode == "node" else 2, sticky="w")
+        if self.mode == "node":
+            ctk.CTkButton(
+                grid, text="框选区域", width=76, height=28,
+                fg_color=theme.ACCENT, text_color="#04121f",
+                hover_color=theme.ACCENT2, font=(theme.FONT, theme.fs(9)),
+                command=self._pick_node_region).grid(row=0, column=4, sticky="w", padx=(6, 0))
         label(grid, "轮询(ms)", 10, theme.MUTED).grid(row=0, column=5, sticky="w", padx=(10, 0))
         self.poll_var = tk.StringVar(value=str(self.group.get("poll_ms", 150)))
         entry(grid, width=70, textvariable=self.poll_var).grid(row=0, column=6, padx=6)
@@ -1331,6 +1516,9 @@ class RulesEditorBase(CleanToplevel):
                       fg_color=theme.PURPLE, text_color="white",
                       command=self._preview_order).pack(side="right", padx=6)
         if self.mode == "node":
+            ctk.CTkButton(bottom, text="测试匹配", width=100, height=38,
+                          fg_color=theme.OK, text_color="#04121f",
+                          command=self._test_matches).pack(side="right", padx=6)
             self.apply_node_btn = ctk.CTkButton(
                 bottom, text="应用到步骤", width=150, height=38,
                 fg_color=theme.ACCENT, text_color="#04121f",
@@ -1349,6 +1537,104 @@ class RulesEditorBase(CleanToplevel):
         return ctk.CTkButton(parent, text=text, command=cmd, width=width, height=28,
                              fg_color=color, hover_color=theme.LINE, text_color=fg,
                              font=(theme.FONT, theme.fs(9))).pack(side="left", padx=2)
+
+    def _pick_node_region(self):
+        if self.mode != "node":
+            return
+        initial = list(self.region)
+        editor = self.master
+        root = getattr(editor, "master_app", None)
+        try:
+            root = root.winfo_toplevel() if root is not None else editor.winfo_toplevel()
+        except Exception:
+            root = editor if editor is not None else self
+        root_state = "normal"
+        try:
+            root.update_idletasks()
+            root_state = str(root.state())
+        except Exception:
+            pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+
+        def hide_windows():
+            for win in (self, editor, root):
+                try:
+                    if win is not None:
+                        win.withdraw()
+                except Exception:
+                    pass
+
+        def restore():
+            try:
+                root.deiconify()
+                if root_state == "zoomed":
+                    root.state("zoomed")
+                root.lift()
+            except Exception:
+                pass
+            for win in (editor, self):
+                try:
+                    if win is not None and win.winfo_exists():
+                        win.deiconify()
+                        win.lift()
+                except Exception:
+                    pass
+            try:
+                self.focus_force()
+                self.grab_set()
+            except Exception:
+                pass
+            self.after(80, finish_restore)
+
+        def finish_restore():
+            try:
+                root.deiconify()
+                root.lift()
+            except Exception:
+                pass
+            for win in (editor, self):
+                try:
+                    if win is not None and win.winfo_exists():
+                        win.deiconify()
+                        win.lift()
+                except Exception:
+                    pass
+            try:
+                self.focus_force()
+                self.grab_set()
+            except Exception:
+                pass
+
+        def done(rect, capture=False):
+            self.region = [int(v) for v in rect]
+            self.group["region"] = list(self.region)
+            self.group["capture_mode"] = "screen"
+            self.group["window_title"] = ""
+            self.group["window_class"] = ""
+            self.group["window_process"] = ""
+            self.group["window_hwnd"] = 0
+            try:
+                from core.screen import grab
+                self.region_shot = grab(tuple(self.region))
+            except Exception:
+                self.region_shot = None
+            self.region_label.configure(text="X=%d Y=%d W=%d H=%d" % tuple(self.region))
+            self.after(40, restore)
+
+        def cancelled():
+            self.after(40, restore)
+
+        def open_picker():
+            try:
+                RegionPicker(root, rect=initial, on_confirm=done, on_cancel=cancelled)
+            except Exception:
+                restore()
+
+        self.after(40, hide_windows)
+        self.after(120, open_picker)
 
     def _refresh_node_policy_label(self):
         if getattr(self, "mode", "") != "node" or not hasattr(self, "policy_wait_label"):
@@ -1527,21 +1813,50 @@ class RulesEditorBase(CleanToplevel):
             if r["id"] == rid:
                 r["enabled"] = bool(val)
 
+    def _rule_capture_context(self):
+        mode = str(self.group.get("capture_mode", "screen") or "screen").lower()
+        if mode == "screen":
+            return "screen", (0, 0), None
+        hwnd = find_window(int(self.group.get("window_hwnd", 0) or 0),
+                           str(self.group.get("window_title", "") or ""),
+                           str(self.group.get("window_class", "") or ""),
+                           str(self.group.get("window_process", "") or ""))
+        if not hwnd:
+            messagebox.showwarning("抓屏窗口", "绑定窗口已失效，请先重新选择抓屏窗口")
+            return None
+        client = client_rect_screen(hwnd)
+        if client is None:
+            messagebox.showwarning("抓屏窗口", "窗口客户区无效，请重新选择抓屏窗口")
+            return None
+        return mode, (int(client[0]), int(client[1])), (int(client[2]), int(client[3]))
+
     def _add_rule(self):
+        context = self._rule_capture_context()
+        if context is None:
+            return
+        capture_mode, window_origin, window_size = context
         RuleDialog(self, None, self.group["links"], self.region_shot, self.region,
                    default_name="规则%d" % (len(self.group["rules"]) + 1),
                    on_save=self._save_rule, on_template_saved=self.on_template_saved,
-                   scope="node" if self.mode == "node" else "background")
+                   scope="node" if self.mode == "node" else "background",
+                   capture_mode=capture_mode, window_origin=window_origin,
+                   window_size=window_size)
 
     def _edit_rule(self, rid=None):
         rid = rid or self.selected_rule_id
         r = next((x for x in self.group["rules"] if x["id"] == rid), None)
         if not r:
             return
+        context = self._rule_capture_context()
+        if context is None:
+            return
+        capture_mode, window_origin, window_size = context
         RuleDialog(self, r, self.group["links"], self.region_shot, self.region,
                    on_save=lambda nr: self._save_rule(nr, rid),
                    on_template_saved=self.on_template_saved,
-                   scope="node" if self.mode == "node" else "background")
+                   scope="node" if self.mode == "node" else "background",
+                   capture_mode=capture_mode, window_origin=window_origin,
+                   window_size=window_size)
 
     def _save_rule(self, r, old_id=None):
         r = normalize_rule(r, scope="node" if self.mode == "node" else "background")
@@ -1662,6 +1977,57 @@ class RulesEditorBase(CleanToplevel):
                 r["group"] = ""
         self._refresh_rules()
         self._refresh_links()
+
+    def _test_matches(self):
+        self.group = self._collect()
+        g = self.group
+        region = g.get("region") or []
+        if not valid_region(region):
+            self.status.configure(text="监控区域无效，无法测试匹配", text_color=theme.DANGER)
+            return
+        rules = [r for r in g.get("rules", []) if r.get("enabled", True)]
+        if not rules:
+            self.status.configure(text="没有启用的监控规则", text_color=theme.WARN)
+            return
+        source = None
+        try:
+            source = make_source(g)
+            origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
+            frame = source.grab(region)
+            if frame is None or frame.size == 0:
+                raise ValueError("抓到空画面")
+            matcher = TemplateMatcher()
+            rows = []
+            hit_count = 0
+            for rule in rules:
+                name = str(rule.get("name", "规则"))
+                if not (rule.get("templates") or rule.get("template")):
+                    rows.append("跳过  %s  未选择图标" % name)
+                    continue
+                started = time.perf_counter()
+                res = match_rule(matcher, frame, region,
+                                 resolve_rule_templates(rule, (ROOT,)), origin)
+                cost_ms = (time.perf_counter() - started) * 1000.0
+                threshold = float(rule.get("threshold", 0.85) or 0.85)
+                matched = res.score >= threshold
+                if matched:
+                    hit_count += 1
+                rows.append("%s  %s  匹配度 %.3f / 阈值 %.3f  %.1fms" % (
+                    "命中" if matched else "未命中", name, res.score, threshold, cost_ms))
+        except Exception as exc:
+            self.status.configure(text="匹配测试失败：%s" % exc, text_color=theme.DANGER)
+            return
+        finally:
+            if source is not None:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+        summary = "命中 %d / %d 条规则" % (hit_count, len(rules))
+        self.status.configure(text="匹配测试：" + summary,
+                              text_color=theme.OK if hit_count else theme.WARN)
+        messagebox.showinfo("监控步骤 · 匹配测试", summary + "\n\n" + "\n".join(rows),
+                            parent=self)
 
     def _preview_order(self):
         self.group = self._collect()

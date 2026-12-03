@@ -13,7 +13,6 @@ from pathlib import Path
 from .hotkeys import parse_hotkey
 from .log import log
 from .screen import MatchResult
-from .script import ScriptDoc
 from .winapi import (key_down, key_up, mouse_down, mouse_up,
                      mouse_wheel, set_cursor_pos)
 from .input_broker import INPUT_BROKER
@@ -214,30 +213,13 @@ def _do_script(player, action, ctx):
     if sp is None:
         log("动作脚本不存在: %s" % name, "WARN")
         return "missing_script"
-    try:
-        doc = ScriptDoc.load(sp)
-    except Exception as exc:
-        log("动作脚本加载失败: %s" % exc, "WARN")
-        return "error"
-    try:
-        player.on_status("运行子脚本: %s" % sp.name, None)
-    except Exception:
-        pass
     anchor = action.get("anchor")
-    if isinstance(anchor, (list, tuple)) and len(anchor) == 2:
-        dx = ctx.match.center[0] - int(anchor[0])
-        dy = ctx.match.center[1] - int(anchor[1])
-        events = player._shift_events(doc.events, dx, dy)
-    else:
-        events = doc.events
-    if action.get("wait", True):
-        if not player._exec_events(events, ctx.match.center):
-            return "stopped"
-    else:
-        import threading
-        threading.Thread(target=player._exec_events, args=(events, ctx.match.center),
-                         daemon=True).start()
-    return "ok"
+    shift_anchor = tuple(anchor) if isinstance(anchor, (list, tuple)) and len(anchor) == 2 else None
+    wait = bool(action.get("wait", True))
+    ok = player._run_sub_script(
+        sp, ctx.match.center if ctx is not None else None, wait,
+        shift_anchor=shift_anchor)
+    return "ok" if ok else "stopped"
 
 
 def execute_actions(player, actions, ctx: ActionContext) -> str:

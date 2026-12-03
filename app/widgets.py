@@ -12,7 +12,7 @@ from . import theme
 
 
 def center_window(win) -> None:
-    """把 Toplevel 居中到主屏（保持当前尺寸）。"""
+    """把 Toplevel 居中到父窗口所在显示器（保持当前尺寸）。"""
     try:
         win.update_idletasks()
         # CTk 的 geometry 以未缩放单位计；直接传 winfo 尺寸会被二次放大
@@ -20,8 +20,38 @@ def center_window(win) -> None:
         h = int(getattr(win, "_current_height", 0) or 0)
         if w <= 1 or h <= 1:
             w, h = win.winfo_width(), win.winfo_height()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        win.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 2)))
+
+        parent = getattr(win, "master", None)
+        try:
+            parent = parent.winfo_toplevel()
+        except Exception:
+            pass
+        if parent is not None and parent is not win:
+            px = int(parent.winfo_rootx()) + max(1, int(parent.winfo_width())) // 2
+            py = int(parent.winfo_rooty()) + max(1, int(parent.winfo_height())) // 2
+        else:
+            px = int(win.winfo_screenwidth()) // 2
+            py = int(win.winfo_screenheight()) // 2
+
+        monitor = None
+        try:
+            import mss
+            with mss.MSS() as sct:
+                for mon in sct.monitors[1:]:
+                    left, top = int(mon["left"]), int(mon["top"])
+                    right = left + int(mon["width"])
+                    bottom = top + int(mon["height"])
+                    if left <= px < right and top <= py < bottom:
+                        monitor = (left, top, int(mon["width"]), int(mon["height"]))
+                        break
+        except Exception:
+            monitor = None
+        if monitor is None:
+            monitor = (0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight()))
+        left, top, mw, mh = monitor
+        x = left + max(0, (mw - w) // 2)
+        y = top + max(0, (mh - h) // 2)
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
     except Exception:
         pass
 
