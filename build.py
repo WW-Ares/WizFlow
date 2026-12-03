@@ -26,6 +26,12 @@ def main() -> int:
         "--hidden-import", "pynput.mouse._win32",
         "--hidden-import", "PIL._tkinter_finder",
         "--hidden-import", "pystray._win32",
+        "--hidden-import", "winrt.windows.media.ocr",
+        "--hidden-import", "winrt.windows.graphics.imaging",
+        "--hidden-import", "winrt.windows.storage.streams",
+        "--hidden-import", "winrt.windows.globalization",
+        "--hidden-import", "winrt.windows.foundation",
+        "--hidden-import", "winrt.windows.foundation.collections",
         str(ROOT / "main.py"),
     ]
     print(" ".join(args))

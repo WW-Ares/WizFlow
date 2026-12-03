@@ -30,13 +30,14 @@ from core.input_broker import INPUT_BROKER
 from core.vdisplay import keepalive
 from core.window_geometry import center_on_primary, rect_visible_enough
 from core.winapi import is_admin, set_awake
+from .page_guide import GuidePageMixin
 from .page_monitor import MonitorPageMixin
 from .page_record import RecordPageMixin
 from .page_settings import SettingsPageMixin
 from .widgets import Pill
 
 
-class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
+class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, ctk.CTk):
     def __init__(self) -> None:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -192,7 +193,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         side.place(x=0, y=0, relwidth=1, relheight=1)
 
         self.nav: dict[str, ctk.CTkButton] = {}
-        items = [("record", "▣ 录制回放"), ("monitor", "◎ 后台监控"), ("settings", "⚙ 设置")]
+        items = [("record", "▣ 录制回放"), ("monitor", "◎ 后台监控"),
+                 ("settings", "⚙ 设置")]
         for i, (key, text) in enumerate(items):
             b = ctk.CTkButton(side, text=text, anchor="w", height=38, width=112,
                               fg_color="transparent", hover_color=theme.CARD2,
@@ -201,13 +203,20 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
             b.pack(padx=6, pady=(10 if i == 0 else 2, 0))
             self.nav[key] = b
 
-        ctk.CTkFrame(side, height=1, fg_color=theme.LINE).pack(fill="x", padx=10, pady=10)
+        footer = ctk.CTkFrame(side, fg_color="transparent")
+        footer.pack(side="bottom", fill="x")
+        ctk.CTkFrame(footer, height=1, fg_color=theme.LINE).pack(
+            fill="x", padx=10, pady=(0, 8))
+        guide = ctk.CTkButton(
+            footer, text="◇ 软件说明", anchor="w", height=38, width=112,
+            fg_color="transparent", hover_color=theme.CARD2,
+            text_color=theme.MUTED, font=(theme.FONT, theme.fs(11.5)),
+            command=lambda: self._show_page("guide"))
+        guide.pack(fill="x", padx=6, pady=(0, 10))
+        self.nav["guide"] = guide
 
-        ctk.CTkLabel(side, text="v%s" % APP_VERSION, font=(theme.MONO, theme.fs(9)),
-                     text_color=theme.MUTED).pack(side="bottom", pady=(0, 10))
-
-        info = ctk.CTkFrame(side, fg_color=theme.CARD, corner_radius=10)
-        info.pack(side="bottom", fill="x", padx=5, pady=(0, 6))
+        info = ctk.CTkFrame(footer, fg_color=theme.CARD, corner_radius=10)
+        info.pack(fill="x", padx=5, pady=(0, 6))
         ctk.CTkLabel(info, text="运行环境", font=(theme.FONT, theme.fs(10), "bold"),
                      text_color=theme.MUTED).pack(anchor="center", pady=(8, 2))
         admin = is_admin()
@@ -217,6 +226,8 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         ctk.CTkLabel(info, text="游戏管理员运行\n需右键管理员",
                      font=(theme.FONT, theme.fs(9)), text_color=theme.MUTED,
                      justify="center").pack(anchor="center", padx=2, pady=(0, 6))
+        ctk.CTkLabel(footer, text="v%s" % APP_VERSION, font=(theme.MONO, theme.fs(9)),
+                     text_color=theme.MUTED).pack(pady=(0, 10))
 
     def _build_content(self):
         self.content = ctk.CTkFrame(self, fg_color="transparent")
@@ -230,12 +241,13 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         self._page_builders = {
             "record": self._build_record_page,
             "monitor": self._build_monitor_page,
+            "guide": self._build_guide_page,
             "settings": self._build_settings_page,
         }
         self._building_page_background = False
         self._preload_pages: set[str] = set()
         self._build_page("record", activate=True)
-        # 监控页和设置页在首次进入时渐进构建；构建一次后常驻并直接切层。
+        # 页面首次进入时构建；构建一次后常驻并直接切层。
 
     def _new_page(self):
         """固定铺满内容区的主页面，不启用页面级滚动条。"""
@@ -365,7 +377,7 @@ class App(RecordPageMixin, MonitorPageMixin, SettingsPageMixin, ctk.CTk):
         for k, b in self.nav.items():
             b.configure(fg_color=theme.CARD2 if k == key else "transparent",
                         text_color=theme.ACCENT if k == key else theme.MUTED)
-        # 三页保持在同一网格中，仅提升当前页层级，避免反复 unmap/map
+        # 页面保持在同一网格中，仅提升当前页层级，避免反复 unmap/map
         # 引发整页布局和 CustomTkinter Canvas 重绘。
         try:
             frame.grid()

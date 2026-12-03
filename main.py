@@ -181,6 +181,21 @@ def _selftest() -> int:
         finally:
             root.destroy()
 
+    def t_windows_ocr():
+        from core.ocr import recognize, status
+        st = status()
+        if not st.get("available"):
+            return "unavailable (skipped): %s" % st.get("error", "")
+        import cv2
+        import numpy as np
+        frame = np.full((100, 560, 3), 255, np.uint8)
+        cv2.putText(frame, "1234567890", (18, 66), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.6, (0, 0, 0), 3, cv2.LINE_AA)
+        res = recognize(frame, "1234567890")
+        compact = "".join(res.text.casefold().split())
+        assert "1234567890" in compact, res.text
+        return "%s %.0fms %s" % (res.language_tag, res.elapsed_ms, res.text[:40])
+
     def t_background():
         from core.monitor_rules import normalize_rule, normalize_monitor_group
         r = normalize_rule({"name": "x", "actions": [{"type": "script", "op": "run"}],
@@ -202,6 +217,7 @@ def _selftest() -> int:
     check("event-describe", t_describe)
     check("parsec-bundle", t_parsec)
     check("background-rules", t_background)
+    check("windows-ocr", t_windows_ocr)
     check("window-capture", t_capture)
 
     text = "\n".join(lines)

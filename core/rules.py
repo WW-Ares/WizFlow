@@ -7,9 +7,11 @@ from typing import Callable
 
 from config import ROOT
 from .capture import make_source
+from .clipboard import read_text as read_clipboard_text
 from .log import log
 from .monitor_rules import (match_rule, normalize_monitor_group,
-                            resolve_rule_templates, rule_has_template)
+                            resolve_rule_templates, rule_has_template,
+                            rule_needs_clipboard, rule_requires_template)
 from .rule_eval import (INPUT_ACTION_TYPES, GroupRuntime, PresenceTracker,
                         RuleState, RuleView, actions_have_input, can_fire, commit,
                         evaluate)
@@ -182,7 +184,7 @@ class BackgroundRuleEngine(threading.Thread):
             if rid in invalid_ids:
                 continue
             rr = resolve_rule_templates(raw, (ROOT,))
-            if not rule_has_template(rr):
+            if rule_requires_template(rr) and not rule_has_template(rr):
                 st = self._state(rid)
                 st.error = "模板不存在"
                 st.present = False
@@ -229,6 +231,8 @@ class BackgroundRuleEngine(threading.Thread):
         now = time.monotonic()
         origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
         results = {}
+        clipboard_text = None
+        clipboard_loaded = False
         for rule in rules:
             rid = str(rule.get("id", ""))
             st = self._state(rid)
@@ -237,11 +241,25 @@ class BackgroundRuleEngine(threading.Thread):
                 results[rid] = st.last_res
                 continue
             try:
-                if not rule.get("templates"):
+                if rule_requires_template(rule) and not rule.get("templates"):
                     raise ValueError("未选择图标模板")
+                if rule_needs_clipboard(rule) and not clipboard_loaded:
+                    clipboard_text = read_clipboard_text()
+                    clipboard_loaded = True
                 t_match = time.perf_counter()
-                res = match_rule(self.matcher, frame, region, rule, origin)
+                if str(rule.get("match_source", "image")) == "text":
+                    res = match_rule(self.matcher, frame, region, rule, origin,
+                                     clipboard_text=clipboard_text)
+                else:
+                    res = match_rule(self.matcher, frame, region, rule, origin)
                 st.cost_ms = (time.perf_counter() - t_match) * 1000.0
+                if res.error:
+                    st.error = res.error
+                    st.score = 0.0
+                    st.next_due = now + max(0.2, poll / 1000.0)
+                    results[rid] = res
+                    continue
+                st.error = ""
                 hit = res.score >= float(rule.get("threshold", 0.85))
                 st.score = float(res.score)
                 st.center = tuple(res.center)

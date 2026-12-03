@@ -110,6 +110,10 @@ class MatchResult:
     w: int = 0
     h: int = 0
     scale: float = 1.0
+    error: str = ""
+    ocr_text: str = ""
+    elapsed_ms: float = 0.0
+    language: str = ""
 
     @property
     def center(self) -> tuple[int, int]:
@@ -359,7 +363,9 @@ class TemplateMatcher:
     @staticmethod
     def _result_copy(result: MatchResult) -> MatchResult:
         return MatchResult(result.score, result.x, result.y,
-                           result.w, result.h, result.scale)
+                           result.w, result.h, result.scale,
+                           result.error, result.ocr_text,
+                           result.elapsed_ms, result.language)
 
     def find(self, frame_bgr: np.ndarray, template_path: str,
              threshold: float = 0.85, multiscale: bool = False,

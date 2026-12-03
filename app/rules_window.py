@@ -13,10 +13,13 @@ from PIL import Image
 from config import ICONS_DIR, ROOT
 from core.actions import action_summary
 from core.capture import client_rect_screen, find_window, make_source
+from core.clipboard import read_text as read_clipboard_text
+from core.ocr import status as ocr_status
 from core.monitor_rules import (exec_policy_from_group, match_rule,
                                 normalize_exec_policy, normalize_link,
                                 normalize_monitor_group, normalize_rule,
-                                resolve_rule_templates, valid_region)
+                                resolve_rule_templates, rule_needs_clipboard,
+                                rule_requires_template, valid_region)
 from core.script import list_scripts
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
@@ -154,6 +157,21 @@ class ActionDialog(ctk.CTkToplevel):
         self.vars[key] = var
         return var
 
+    def _click_mode_selector(self, default):
+        row = ctk.CTkFrame(self.form, fg_color="transparent")
+        row.pack(fill="x", pady=3)
+        label(row, "操作方式", 10, theme.MUTED, width=100, anchor="w").pack(side="left")
+        var = tk.StringVar(value=str(default))
+        for mode in CLICK_MODES:
+            rb = ctk.CTkRadioButton(
+                row, text=mode, variable=var, value=mode,
+                font=(theme.FONT, theme.fs(10)),
+                command=lambda selected=mode: self._on_click_mode_change(selected))
+            rb.pack(side="left", padx=(0, 14))
+        Tooltip(row, "单击/双击/三击为连续点击；长按使用按住时长")
+        self.vars["click_mode"] = var
+        return var
+
     def _switch(self, key, text, default):
         var = tk.BooleanVar(value=bool(default))
         sw = ctk.CTkSwitch(self.form, text=text, variable=var, font=(theme.FONT, theme.fs(10)),
@@ -185,8 +203,7 @@ class ActionDialog(ctk.CTkToplevel):
             is_long_press = str(a.get("type", "")).lower() == "long_press"
             if is_long_press:
                 click_mode = "长按"
-            self._combo("click_mode", "操作方式", list(CLICK_MODES), click_mode,
-                        command=self._on_click_mode_change)
+            self._click_mode_selector(click_mode)
             self._field("interval_ms", "点击间隔(ms)", a.get("interval_ms", 70), 80)
             self._field("hold_ms", "按住时长(ms)",
                         a.get("hold_ms", 1000 if is_long_press else 40), 80)
@@ -620,11 +637,23 @@ class RuleDialog(CleanToplevel):
         self.name_var = tk.StringVar(value=self.rule.get("name", "规则"))
         entry(grid, width=220, textvariable=self.name_var).grid(
             row=0, column=1, sticky="w", padx=(6, 28))
-        label(grid, "优先级", 9, theme.MUTED).grid(row=0, column=2, sticky="w")
-        self.priority_var = tk.StringVar(value=str(self.rule.get("priority", 50)))
-        entry(grid, width=80, textvariable=self.priority_var).grid(
-            row=0, column=3, sticky="w", padx=(6, 10))
-        label(grid, "越大越先", 9).grid(row=0, column=4, sticky="w")
+        label(grid, "优先级（1-10）", 9, theme.MUTED).grid(row=0, column=2, sticky="w")
+        self.priority_var = tk.StringVar(value=str(self.rule.get("priority", 5)))
+        self.priority_entry = entry(grid, width=64, textvariable=self.priority_var)
+        self.priority_entry.grid(row=0, column=3, sticky="w", padx=(6, 10))
+        Tooltip(self.priority_entry, "1最小，10最大")
+        label(grid, "关联组", 9, theme.MUTED).grid(row=0, column=4, sticky="w")
+        cur_group = self.rule.get("group", "")
+        cur_name = next((l.get("name", l.get("id", "")) for l in self.links
+                         if l.get("id") == cur_group), "（独立）")
+        self.group_var = tk.StringVar(value=cur_name)
+        names = ["（独立）"] + [l.get("name", l.get("id", "")) for l in self.links]
+        self.group_menu = ctk.CTkOptionMenu(
+            grid, variable=self.group_var, values=names, width=182, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9)), dropdown_font=(theme.FONT, theme.fs(9)))
+        self.group_menu.grid(row=0, column=5, sticky="w", padx=(6, 0))
+        Tooltip(self.group_menu, "加入关联组后按组策略（互斥/全部/顺序）触发")
 
         label(grid, "阈值", 9, theme.MUTED).grid(row=1, column=0, sticky="w", pady=3)
         th = ctk.CTkFrame(grid, fg_color="transparent")
@@ -676,18 +705,16 @@ class RuleDialog(CleanToplevel):
         self.enabled_var = tk.BooleanVar(value=bool(self.rule.get("enabled", True)))
         self.resident_var = tk.BooleanVar(value=bool(self.rule.get("resident", False)))
 
-        label(grid, "关联组", 9, theme.MUTED).grid(row=3, column=0, sticky="w", pady=(6, 3))
-        cur_group = self.rule.get("group", "")
-        cur_name = next((l.get("name", l.get("id", "")) for l in self.links
-                         if l.get("id") == cur_group), "（独立）")
-        self.group_var = tk.StringVar(value=cur_name)
-        names = ["（独立）"] + [l.get("name", l.get("id", "")) for l in self.links]
-        gm = ctk.CTkOptionMenu(grid, variable=self.group_var, values=names, width=200, height=28,
-                               fg_color=theme.CARD2, button_color=theme.LINE,
-                               font=(theme.FONT, theme.fs(10)),
-                               dropdown_font=(theme.FONT, theme.fs(10)))
-        gm.grid(row=3, column=1, sticky="w", padx=(6, 18), pady=(6, 3))
-        Tooltip(gm, "加入关联组后按组策略（互斥/全部/顺序）触发")
+        label(grid, "匹配来源", 9, theme.MUTED).grid(
+            row=3, column=0, sticky="w", pady=(6, 3))
+        self.match_source_var = tk.StringVar(
+            value="文字匹配" if str(self.rule.get("match_source", "image")) == "text" else "图像模板")
+        self.match_source_menu = ctk.CTkOptionMenu(
+            grid, variable=self.match_source_var, values=["图像模板", "文字匹配"],
+            width=110, height=28, fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9)),
+            command=lambda _v: self._refresh_match_source())
+        self.match_source_menu.grid(row=3, column=1, sticky="w", padx=(6, 18), pady=(6, 3))
 
         match_opts = ctk.CTkFrame(grid, fg_color="transparent")
         match_opts.grid(row=3, column=2, columnspan=4, sticky="w",
@@ -730,7 +757,42 @@ class RuleDialog(CleanToplevel):
             side="left", padx=(10, 0))
         self._refresh_region_fields()
 
-        icon_row = ctk.CTkFrame(top, fg_color="transparent")
+        self.text_panel = ctk.CTkFrame(top, fg_color=theme.CARD2, corner_radius=10)
+        text_grid = ctk.CTkFrame(self.text_panel, fg_color="transparent")
+        text_grid.pack(fill="x", padx=12, pady=8)
+        label(text_grid, "文字来源", 9, theme.MUTED).grid(row=0, column=0, sticky="w")
+        self.text_source_var = tk.StringVar(
+            value="输入文字" if str(self.rule.get("text_source", "clipboard")) == "input" else "剪贴板匹配")
+        ctk.CTkOptionMenu(
+            text_grid, variable=self.text_source_var,
+            values=["剪贴板匹配", "输入文字"], width=116, height=28,
+            fg_color=theme.CARD, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9)),
+            command=lambda _v: self._refresh_text_controls()).grid(
+                row=0, column=1, sticky="w", padx=(6, 18))
+        label(text_grid, "比较", 9, theme.MUTED).grid(row=0, column=2, sticky="w")
+        self.text_compare_var = tk.StringVar(
+            value="不包含" if str(self.rule.get("text_compare", "contains")) == "not_contains" else "包含")
+        ctk.CTkOptionMenu(
+            text_grid, variable=self.text_compare_var, values=["包含", "不包含"],
+            width=92, height=28, fg_color=theme.CARD, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9))).grid(row=0, column=3, sticky="w", padx=(6, 18))
+        self.ignore_case_var = tk.BooleanVar(value=bool(self.rule.get("ignore_case", True)))
+        ctk.CTkCheckBox(
+            text_grid, text="忽略大小写", variable=self.ignore_case_var,
+            font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18).grid(
+                row=0, column=4, sticky="w")
+        self.text_value_var = tk.StringVar(value=str(self.rule.get("text_value", "") or ""))
+        self.text_value_entry = entry(
+            text_grid, width=280, textvariable=self.text_value_var)
+        self.text_value_entry.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(7, 0))
+        text_grid.grid_columnconfigure(4, weight=1)
+        self.clipboard_label = label(text_grid, "", 9, theme.MUTED, anchor="w")
+        self.clipboard_label.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(7, 0))
+        self.clipboard_label.grid_remove()
+
+        self.icon_row = ctk.CTkFrame(top, fg_color="transparent")
+        icon_row = self.icon_row
         icon_row.pack(fill="x", padx=14, pady=(0, 6))
         label(icon_row, "模板", 9, theme.MUTED, width=44, anchor="w").pack(side="left")
         ctk.CTkButton(icon_row, text="添加模板（截图）", width=150, height=32,
@@ -743,12 +805,14 @@ class RuleDialog(CleanToplevel):
                       command=self._pick_from_library).pack(side="left", padx=4)
         self.tpl_label = label(icon_row, "", 9, theme.MUTED)
         self.tpl_label.pack(side="left", padx=10)
-        label(top, "可添加多个图片模板，任意一个命中即算命中；建议只裁剪图标核心区域。",
-              9, theme.MUTED, anchor="w", justify="left", wraplength=820).pack(
-            anchor="w", padx=14, pady=(0, 4))
+        self.template_hint = label(
+            top, "可添加多个图片模板，任意一个命中即算命中；建议只裁剪图标核心区域。",
+            9, theme.MUTED, anchor="w", justify="left", wraplength=820)
+        self.template_hint.pack(anchor="w", padx=14, pady=(0, 4))
         self.tpl_box = AutoScrollFrame(top, height=150)
         self.tpl_box.pack(fill="x", padx=14, pady=(0, 8))
         self._refresh_templates()
+        self._refresh_match_source()
 
         acts_row = ctk.CTkFrame(self.scroll, fg_color="transparent")
         acts_row.pack(fill="x", padx=16, pady=(0, 8))
@@ -956,6 +1020,46 @@ class RuleDialog(CleanToplevel):
         self._add_template("icons/" + Path(path).name)
         self.template_rect = []
         self._refresh_templates()
+
+    def _refresh_match_source(self):
+        text_mode = self.match_source_var.get() == "文字匹配"
+        if text_mode:
+            for widget in (self.icon_row, self.template_hint, self.tpl_box):
+                try:
+                    widget.pack_forget()
+                except Exception:
+                    pass
+            self.text_panel.pack(fill="x", padx=14, pady=(0, 8))
+            self._refresh_text_controls()
+            self.after(20, self._fit_height)
+        else:
+            self.text_panel.pack_forget()
+            self.icon_row.pack(fill="x", padx=14, pady=(0, 6))
+            self.template_hint.pack(anchor="w", padx=14, pady=(0, 4))
+            self.tpl_box.pack(fill="x", padx=14, pady=(0, 8))
+            self.after(20, self._fit_height)
+
+    def _refresh_text_controls(self):
+        source = self.text_source_var.get()
+        try:
+            if source == "剪贴板匹配":
+                self.text_value_entry.grid_remove()
+                self.clipboard_label.grid()
+                text = read_clipboard_text()
+                if text is None:
+                    preview = "当前剪贴板：为空、无文字或被占用"
+                    color = theme.WARN
+                else:
+                    shown = " ".join(text.split())
+                    preview = "当前剪贴板：%s" % (shown[:90] + ("…" if len(shown) > 90 else ""))
+                    color = theme.MUTED
+                self.clipboard_label.configure(text=preview, text_color=color)
+            else:
+                self.clipboard_label.grid_remove()
+                self.text_value_entry.configure(state="normal")
+                self.text_value_entry.grid()
+        except Exception:
+            pass
 
     def _crop_icon(self):
         region = self._region_from_fields()
@@ -1177,21 +1281,29 @@ class RuleDialog(CleanToplevel):
 
     def _validate(self):
         issues = []
-        if not self.templates:
-            issues.append("没有选择图标模板")
-        for t in self.templates:
-            img = load_image(t)
-            if img is None:
-                issues.append("模板不存在：%s" % t)
-                continue
-            h, w = img.shape[:2]
-            if w < 8 or h < 8:
-                issues.append("模板过小：%s（%dx%d）" % (Path(t).name, w, h))
-        try:
-            if float(self.threshold_var.get()) < 0.6:
-                issues.append("阈值低于 0.60，可能误判")
-        except Exception:
-            pass
+        text_mode = self.match_source_var.get() == "文字匹配"
+        if text_mode:
+            if self.text_source_var.get() == "输入文字" and not self.text_value_var.get().strip():
+                issues.append("输入文字模式必须填写目标文字")
+            st = ocr_status()
+            if not st.get("available"):
+                issues.append("Windows OCR 不可用：%s" % st.get("error", "缺少 OCR 语言包"))
+        else:
+            if not self.templates:
+                issues.append("没有选择图标模板")
+            for t in self.templates:
+                img = load_image(Path(resolve_image_path(t, (ROOT,))))
+                if img is None:
+                    issues.append("模板不存在：%s" % t)
+                    continue
+                h, w = img.shape[:2]
+                if w < 8 or h < 8:
+                    issues.append("模板过小：%s（%dx%d）" % (Path(t).name, w, h))
+            try:
+                if float(self.threshold_var.get()) < 0.6:
+                    issues.append("阈值低于 0.60，可能误判")
+            except Exception:
+                pass
         region = self._region_from_fields()
         if not valid_region(region):
             issues.append("请先框选本监控区域")
@@ -1211,7 +1323,7 @@ class RuleDialog(CleanToplevel):
                 return
         r = normalize_rule(self.rule, scope=self.scope)
         r["name"] = self.name_var.get().strip() or "规则"
-        r["priority"] = int(float(self.priority_var.get() or 50))
+        r["priority"] = max(1, min(10, int(float(self.priority_var.get() or 5))))
         r["threshold"] = float(self.threshold_var.get())
         r["multiscale"] = bool(self.multiscale_var.get())
         r["cooldown_ms"] = max(0, int(float(self.cooldown_var.get() or 0)))
@@ -1219,6 +1331,11 @@ class RuleDialog(CleanToplevel):
         r["absent_ms"] = max(0, int(float(self.absent_ms_var.get() or 0)))
         r["fires_per_present"] = max(0, int(float(self.fires_var.get() or 0)))
         r["enabled"] = bool(self.enabled_var.get())
+        r["match_source"] = "text" if self.match_source_var.get() == "文字匹配" else "image"
+        r["text_source"] = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+        r["text_value"] = self.text_value_var.get()
+        r["text_compare"] = "not_contains" if self.text_compare_var.get() == "不包含" else "contains"
+        r["ignore_case"] = bool(self.ignore_case_var.get())
         r["templates"] = list(self.templates)
         r["template_rect"] = list(self.template_rect)
         region = self._region_from_fields()
@@ -1255,6 +1372,9 @@ class RuleDialog(CleanToplevel):
 
     def _fit_height(self):
         """按内容实际高度收缩窗口，保证固定尺寸下刚好显示全部内容。"""
+        if getattr(self, "match_source_var", None) is not None and self.match_source_var.get() == "文字匹配":
+            self.geometry("1000x900")
+            return
         try:
             self.update_idletasks()
             bottoms = [c for c in self.winfo_children() if c is not self.scroll]
@@ -1317,7 +1437,7 @@ class LinkDialog(ctk.CTkToplevel):
         old = set(self.link.get("members") or [])
         for r in self.rules:
             var = tk.BooleanVar(value=r.get("id") in old)
-            ctk.CTkCheckBox(box, text="%s  (优先级 %d)" % (r.get("name", r.get("id")), r.get("priority", 50)),
+            ctk.CTkCheckBox(box, text="%s  (优先级 %d)" % (r.get("name", r.get("id")), r.get("priority", 5)),
                             variable=var, font=(theme.FONT, theme.fs(10))).pack(
                 anchor="w", pady=3, padx=6)
             self.member_vars[r.get("id")] = var
@@ -1692,7 +1812,7 @@ class RulesEditorBase(CleanToplevel):
             label(empty, "监控组（多规则）", 12, theme.TEXT, anchor="w").pack(
                 fill="x", padx=12, pady=(10, 2))
             label(empty, "用于在一个脚本步骤中监控多个图标，并配置触发条件、规则关系和动作。\n"
-                         "只监控一个图标时，请使用「等待图像」。", 9, theme.MUTED,
+                         "只监控一个图标或文字时，请使用「监控图像/文字」。", 9, theme.MUTED,
                   anchor="w", justify="left", wraplength=430).pack(fill="x", padx=12)
             ctk.CTkButton(empty, text="+ 添加第一条规则", height=30,
                           fg_color=theme.ACCENT, text_color="#04121f",
@@ -1721,7 +1841,7 @@ class RulesEditorBase(CleanToplevel):
             else:
                 ctk.CTkLabel(row, text="无图", width=40, text_color=theme.MUTED,
                              font=(theme.FONT, theme.fs(8))).pack(side="left", padx=2)
-            ctk.CTkButton(row, text="%s  P%d" % (r.get("name", "规则"), r.get("priority", 50)),
+            ctk.CTkButton(row, text="%s  P%d" % (r.get("name", "规则"), r.get("priority", 5)),
                           anchor="w", fg_color="transparent", hover_color=theme.LINE,
                           text_color=theme.TEXT, font=(theme.FONT, theme.fs(10)),
                           command=lambda rid=r["id"]: self._select(rid)).pack(
@@ -1999,21 +2119,36 @@ class RulesEditorBase(CleanToplevel):
             matcher = TemplateMatcher()
             rows = []
             hit_count = 0
+            clipboard_text = None
+            clipboard_loaded = False
             for rule in rules:
                 name = str(rule.get("name", "规则"))
-                if not (rule.get("templates") or rule.get("template")):
+                text_rule = not rule_requires_template(rule)
+                if not text_rule and not (rule.get("templates") or rule.get("template")):
                     rows.append("跳过  %s  未选择图标" % name)
                     continue
+                if rule_needs_clipboard(rule) and not clipboard_loaded:
+                    clipboard_text = read_clipboard_text()
+                    clipboard_loaded = True
                 started = time.perf_counter()
                 res = match_rule(matcher, frame, region,
-                                 resolve_rule_templates(rule, (ROOT,)), origin)
+                                 resolve_rule_templates(rule, (ROOT,)), origin,
+                                 clipboard_text=clipboard_text)
                 cost_ms = (time.perf_counter() - started) * 1000.0
-                threshold = float(rule.get("threshold", 0.85) or 0.85)
+                if res.error:
+                    rows.append("错误  %s  %s" % (name, res.error))
+                    continue
+                threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85) or 0.85)
                 matched = res.score >= threshold
                 if matched:
                     hit_count += 1
-                rows.append("%s  %s  匹配度 %.3f / 阈值 %.3f  %.1fms" % (
-                    "命中" if matched else "未命中", name, res.score, threshold, cost_ms))
+                if text_rule:
+                    rows.append("%s  %s  OCR：%s  %.1fms" % (
+                        "命中" if matched else "未命中", name,
+                        (res.ocr_text or "未识别到文字")[:120], res.elapsed_ms))
+                else:
+                    rows.append("%s  %s  匹配度 %.3f / 阈值 %.3f  %.1fms" % (
+                        "命中" if matched else "未命中", name, res.score, threshold, cost_ms))
         except Exception as exc:
             self.status.configure(text="匹配测试失败：%s" % exc, text_color=theme.DANGER)
             return
@@ -2043,11 +2178,19 @@ class RulesEditorBase(CleanToplevel):
             return
         matcher = TemplateMatcher()
         hits = []
+        clipboard_text = None
+        clipboard_loaded = False
         for i, r in enumerate(g["rules"]):
-            if not r.get("enabled", True) or not (r.get("templates") or r.get("template")):
+            text_rule = not rule_requires_template(r)
+            if not r.get("enabled", True) or (not text_rule and not (r.get("templates") or r.get("template"))):
                 continue
-            res = match_rule(matcher, frame, region, resolve_rule_templates(r, (ROOT,)))
-            if res.score >= r["threshold"]:
+            if rule_needs_clipboard(r) and not clipboard_loaded:
+                clipboard_text = read_clipboard_text()
+                clipboard_loaded = True
+            res = match_rule(matcher, frame, region, resolve_rule_templates(r, (ROOT,)),
+                             clipboard_text=clipboard_text)
+            threshold = 1.0 if text_rule else float(r["threshold"])
+            if not res.error and res.score >= threshold:
                 hits.append((r, res))
         hits.sort(key=lambda x: (-x[0]["priority"], -x[1].score))
         limit = g.get("max_actions_per_tick", 1)

@@ -13,7 +13,8 @@ from config import ICONS_DIR, ROOT, SCRIPTS_DIR
 from core.hotkeys import parse_hotkey
 from core.keynames import normalize_key_name
 from core.script import list_scripts
-from core.monitor_rules import group_to_event
+from core.clipboard import read_text as read_clipboard_text
+from core.monitor_rules import group_to_event, match_rule
 from core.winapi import EXTENDED_VKS
 from . import theme
 from .key_record_dialog import KeyRecordDialog
@@ -32,7 +33,7 @@ KIND_WHEEL = "滚轮"
 KIND_KEY = "键盘按键"
 KIND_TEXT = "文本输入"
 KIND_WAIT = "等待"
-KIND_MONITOR = "等待图像"
+KIND_MONITOR = "监控图像/文字"
 KIND_GROUP = "监控组（多规则）"
 KIND_SCRIPT = "运行脚本"
 KIND_RAW = "原始 JSON"
@@ -47,6 +48,33 @@ BUTTON_NAMES = {v: k for k, v in BUTTONS}
 MODS = [("ctrl", 0x11), ("alt", 0x12), ("shift", 0x10), ("win", 0x5B)]
 MOD_MASKS = {"ctrl": 0x0002, "alt": 0x0001, "shift": 0x0004, "win": 0x0008}
 MOD_VKS = dict(MODS)
+
+
+def build_mouse_click_events(button: str, mode: str, x: int, y: int,
+                             delay: float, interval_ms: int = 70,
+                             hold_ms: int = 1000) -> list[dict]:
+    down = {"type": "event", "event_type": "EM",
+            "action_type": "mouse %s down" % button,
+            "action": [int(x), int(y)], "delay": delay}
+    up = {"type": "event", "event_type": "EM",
+          "action_type": "mouse %s up" % button,
+          "action": [int(x), int(y)], "delay": 0}
+    if mode in ("单击", "双击", "三击"):
+        count = {"单击": 1, "双击": 2, "三击": 3}[mode]
+        events = []
+        for index in range(count):
+            down_item = dict(down)
+            down_item["delay"] = delay if index == 0 else max(0, int(interval_ms))
+            events.extend([down_item, dict(up)])
+        return events
+    if mode == "长按":
+        long_up = dict(up)
+        long_up["delay"] = max(1, int(hold_ms))
+        return [down, long_up]
+    if mode == "按下":
+        return [down]
+    up["delay"] = delay
+    return [up]
 
 
 def pretty_combo(text: str) -> str:
@@ -132,7 +160,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         head.pack(fill="x", padx=18, pady=(16, 6))
         label(head, "节点类型", 11, theme.MUTED).pack(side="left")
         self.kind_var = tk.StringVar(value=self._detect_kind())
-        ctk.CTkOptionMenu(head, variable=self.kind_var, values=KINDS, width=150, height=30,
+        ctk.CTkOptionMenu(head, variable=self.kind_var, values=KINDS, width=180, height=30,
                           fg_color=theme.CARD2, button_color=theme.LINE,
                           dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(11)),
                           command=lambda _v: self._rebuild()).pack(side="left", padx=8)
@@ -374,14 +402,44 @@ class EventEditorDialog(ctk.CTkToplevel):
         row = self._row()
         self._field_label(row, "动作方式")
         self.vars["mode"] = tk.StringVar(value=mode)
-        ctk.CTkOptionMenu(row, variable=self.vars["mode"], values=["单击", "按下", "抬起"],
-                          width=110, height=30, fg_color=theme.CARD,
-                          button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
-                          font=(theme.FONT, theme.fs(11))).pack(side="left")
-        label(row, "单击 = 自动生成按下 + 抬起两个节点", 9).pack(side="left", padx=10)
+        self.mode_menu = ctk.CTkOptionMenu(
+            row, variable=self.vars["mode"],
+            values=["单击", "双击", "三击", "长按", "按下", "抬起"],
+            width=110, height=30, fg_color=theme.CARD,
+            button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
+            font=(theme.FONT, theme.fs(11)),
+            command=lambda _v: self._refresh_click_mode_fields())
+        self.mode_menu.pack(side="left")
 
-        self._coords(self._row())
-        self._hint("提示：屏幕取点会临时隐藏本窗口，点一下目标位置即可。")
+        self.interval_row = self._row()
+        self._field_label(self.interval_row, "点击间隔")
+        self.vars["interval"] = tk.StringVar(value="70")
+        self._entry(self.interval_row, 72, self.vars["interval"]).pack(side="left")
+        label(self.interval_row, "ms", 9, theme.MUTED).pack(side="left", padx=4)
+
+        self.hold_row = self._row()
+        self._field_label(self.hold_row, "长按时长")
+        self.vars["hold"] = tk.StringVar(value="1000")
+        self._entry(self.hold_row, 72, self.vars["hold"]).pack(side="left")
+        label(self.hold_row, "ms", 9, theme.MUTED).pack(side="left", padx=4)
+
+        self.coords_row = self._row()
+        self._coords(self.coords_row)
+        self._hint("屏幕取点会临时隐藏本窗口，点一下目标位置即可。")
+        self._refresh_click_mode_fields()
+
+    def _refresh_click_mode_fields(self):
+        if not hasattr(self, "interval_row") or not hasattr(self, "hold_row"):
+            return
+        mode = self.vars["mode"].get()
+        if mode in ("双击", "三击"):
+            self.interval_row.pack(fill="x", pady=5, before=self.coords_row)
+        else:
+            self.interval_row.pack_forget()
+        if mode == "长按":
+            self.hold_row.pack(fill="x", pady=5, before=self.coords_row)
+        else:
+            self.hold_row.pack_forget()
 
     def _build_move(self):
         self._coords(self._row(), *self._xy())
@@ -482,6 +540,8 @@ class EventEditorDialog(ctk.CTkToplevel):
         ev = self.event
         first_rule = (ev.get("rules") or [{}])[0] if isinstance(ev.get("rules"), list) else {}
         self._template_rect = list(first_rule.get("template_rect") or [])
+        self._monitor_preview_frame = None
+        self._monitor_preview_region = []
         self.vars["name"] = tk.StringVar(value=str(ev.get("name", "监控1")))
 
         def txt(master, content, size=9, color=theme.MUTED, **kwargs):
@@ -512,6 +572,12 @@ class EventEditorDialog(ctk.CTkToplevel):
         head = line(0, "监控目标", pady=0)
         txt(head, "节点名称", 10, theme.MUTED).pack(side="left")
         self._entry(head, 250, self.vars["name"], mono=False).pack(side="left", padx=(8, 0))
+        txt(head, "匹配来源", 9, theme.MUTED).pack(side="left", padx=(16, 4))
+        self.monitor_match_source_var = tk.StringVar(
+            value="文字匹配" if str(first_rule.get("match_source", "image")) == "text" else "图像模板")
+        self._native_combo(
+            head, self.monitor_match_source_var, ["图像模板", "文字匹配"], width=11,
+            command=lambda _v: self._refresh_monitor_match_source()).pack(side="left")
 
         region_row = line(1, "监控区域")
         region = ev.get("region") or [0, 0, 0, 0]
@@ -539,7 +605,14 @@ class EventEditorDialog(ctk.CTkToplevel):
         self.thumb_label.pack(side="left")
         txt(preview_row, "坐标可微调", 9, theme.MUTED).pack(side="left", padx=(12, 0))
 
-        icon_row = line(3, "目标图标")
+        target_label = native_label(
+            grid, "目标图标", 10, theme.TEXT, bg=theme.CARD, anchor="nw",
+            font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold"))
+        target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
+        self.target_label = target_label
+        icon_row = tk.Frame(grid, bg=theme.CARD, bd=0, highlightthickness=0)
+        icon_row.grid(row=3, column=1, sticky="ew", pady=(3, 0))
+        self.icon_row = icon_row
         self.tpl_thumb_label = ctk.CTkLabel(
             icon_row, text="无图", font=(theme.FONT, theme.fs(9)),
             text_color=theme.MUTED, width=64, height=46,
@@ -562,11 +635,39 @@ class EventEditorDialog(ctk.CTkToplevel):
                       text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
                       command=self._capture_monitor_template).pack(side="left")
 
+        self.text_match_host = tk.Frame(grid, bg=theme.CARD, bd=0, highlightthickness=0)
+        self.text_match_host.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        trow = tk.Frame(self.text_match_host, bg=theme.CARD)
+        trow.pack(fill="x")
+        txt(trow, "匹配文字", 10, theme.TEXT, width=72).pack(side="left")
+        txt(trow, "文字来源", 9, theme.MUTED).pack(side="left", padx=(8, 0))
+        self.text_source_var = tk.StringVar(
+            value="输入文字" if str(first_rule.get("text_source", "clipboard")) == "input" else "剪贴板匹配")
+        self._native_combo(trow, self.text_source_var, ["剪贴板匹配", "输入文字"], width=12,
+                           command=lambda _v: self._refresh_text_match_controls()).pack(
+                               side="left", padx=(4, 12))
+        txt(trow, "比较", 9, theme.MUTED).pack(side="left")
+        self.text_compare_var = tk.StringVar(
+            value="不包含" if str(first_rule.get("text_compare", "contains")) == "not_contains" else "包含")
+        self._native_combo(trow, self.text_compare_var, ["包含", "不包含"], width=7).pack(
+            side="left", padx=(4, 12))
+        self.ignore_case_var = tk.BooleanVar(value=bool(first_rule.get("ignore_case", True)))
+        ctk.CTkCheckBox(trow, text="忽略大小写", variable=self.ignore_case_var,
+                        font=(theme.FONT, theme.fs(9)), checkbox_width=18,
+                        checkbox_height=18).pack(side="left")
+        self.text_target_var = tk.StringVar(value=str(first_rule.get("text_value", "") or ""))
+        self.text_target_entry = self._entry(self.text_match_host, 420, self.text_target_var, mono=False)
+        self.clipboard_preview_label = txt(
+            self.text_match_host, "", 8, theme.MUTED, anchor="w", justify="left")
+        self.clipboard_preview_label.pack(fill="x", pady=(3, 0))
+        self.text_match_host.grid_remove()
+
         match_row = line(4, "匹配参数")
         txt(match_row, "阈值", 9, theme.MUTED).pack(side="left", padx=(0, 4))
         self.vars["threshold"] = tk.StringVar(
             value="%g" % float(ev.get("threshold", 0.85) or 0.85))
-        self._entry(match_row, 66, self.vars["threshold"]).pack(side="left")
+        self.threshold_entry = self._entry(match_row, 66, self.vars["threshold"])
+        self.threshold_entry.pack(side="left")
         txt(match_row, "轮询", 9, theme.MUTED).pack(side="left", padx=(14, 4))
         self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
         self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
@@ -612,6 +713,7 @@ class EventEditorDialog(ctk.CTkToplevel):
 
         action_row = tk.Frame(self.body, bg=theme.BG, height=166,
                               bd=0, highlightthickness=0)
+        self.action_row = action_row
         action_row.pack(fill="x", padx=4, pady=(6, 4))
         action_row.grid_propagate(False)
         action_row.grid_rowconfigure(0, weight=1)
@@ -634,6 +736,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         action_box(1, "未命中 / 超时动作", ev.get("on_miss"), "timeout_actions")
 
         self._refresh_monitor_policy_fields()
+        self._refresh_monitor_match_source()
         self.after(150, self._refresh_monitor_thumb)
         self.after(180, self._refresh_tpl_thumb)
 
@@ -650,6 +753,55 @@ class EventEditorDialog(ctk.CTkToplevel):
             unlimited = self.time_limit_mode_var.get() == "不限时"
             self.time_limit_entry.configure(state="disabled" if unlimited else "normal")
             self.time_limit_unit.configure(text="" if unlimited else "ms")
+
+    def _refresh_monitor_match_source(self):
+        if not hasattr(self, "text_match_host"):
+            return
+        text_mode = self.monitor_match_source_var.get() == "文字匹配"
+        if text_mode:
+            self.icon_row.grid_remove()
+            self.target_label.grid_remove()
+            self.text_match_host.grid(row=3, column=0, columnspan=2, sticky="ew")
+            self.action_row.configure(height=146)
+            try:
+                self.threshold_entry.configure(state="disabled")
+                self.multiscale_check.configure(state="disabled")
+            except Exception:
+                pass
+            self._refresh_text_match_controls()
+        else:
+            self.text_match_host.grid_remove()
+            self.icon_row.grid()
+            self.action_row.configure(height=166)
+            self.target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
+            self.target_label.configure(text="目标图标")
+            try:
+                self.threshold_entry.configure(state="normal")
+                self.multiscale_check.configure(state="normal")
+            except Exception:
+                pass
+
+    def _refresh_text_match_controls(self):
+        source = self.text_source_var.get()
+        try:
+            self.text_target_entry.pack_forget()
+            self.clipboard_preview_label.pack_forget()
+            if source == "输入文字":
+                self.text_target_entry.configure(state="normal")
+                self.text_target_entry.pack(fill="x", pady=(3, 0))
+            else:
+                value = read_clipboard_text()
+                if value is None:
+                    preview = "当前剪贴板：为空、无文字或被占用"
+                    color = theme.WARN
+                else:
+                    shown = " ".join(value.split())
+                    preview = "当前剪贴板：%s" % (shown[:70] + ("…" if len(shown) > 70 else ""))
+                    color = theme.MUTED
+                self.clipboard_preview_label.configure(text=preview, fg=color)
+                self.clipboard_preview_label.pack(fill="x", pady=(3, 0))
+        except Exception:
+            pass
 
     def _monitor_region(self):
         try:
@@ -785,6 +937,8 @@ class EventEditorDialog(ctk.CTkToplevel):
             return
         region = self._monitor_region()
         if not region:
+            self._monitor_preview_frame = None
+            self._monitor_preview_region = []
             self._clear_preview_image(
                 self.thumb_label, "_thumb_img", "未设置监控区域")
             return
@@ -792,12 +946,16 @@ class EventEditorDialog(ctk.CTkToplevel):
             frame = grab(tuple(region))
             if frame is None or frame.size == 0:
                 raise ValueError("空画面")
+            self._monitor_preview_frame = frame.copy()
+            self._monitor_preview_region = list(region)
             from PIL import Image
             pil = to_ctk_image(frame)
             pil.thumbnail((420, 100), Image.LANCZOS)
             cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
             self._set_preview_image(self.thumb_label, "_thumb_img", cimg)
         except Exception as exc:
+            self._monitor_preview_frame = None
+            self._monitor_preview_region = []
             self._clear_preview_image(
                 self.thumb_label, "_thumb_img", "预览失败：%s" % exc)
 
@@ -810,7 +968,8 @@ class EventEditorDialog(ctk.CTkToplevel):
                 self.tpl_thumb_label, "_tpl_thumb_img", "未选择图标")
             return
         try:
-            img = load_image(Path(path))
+            resolved = resolve_image_path(path, (ROOT, self.script_dir))
+            img = load_image(Path(resolved))
             if img is None:
                 raise ValueError("无法读取")
             from PIL import Image
@@ -836,6 +995,43 @@ class EventEditorDialog(ctk.CTkToplevel):
         region = self._monitor_region()
         if not region:
             self._warn("请先框选监控区域")
+            return
+        if self.monitor_match_source_var.get() == "文字匹配":
+            text_source = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+            target = self.text_target_var.get()
+            if text_source == "input" and not target.strip():
+                self._warn("请输入要匹配的文字")
+                return
+            rule = {
+                "region": list(region), "match_source": "text",
+                "text_source": text_source, "text_value": target,
+                "text_compare": "not_contains" if self.text_compare_var.get() == "不包含" else "contains",
+                "ignore_case": bool(self.ignore_case_var.get()),
+                "templates": [], "threshold": 0.85, "multiscale": False,
+            }
+            try:
+                frame = grab(tuple(region))
+                if frame is None or frame.size == 0:
+                    raise ValueError("抓到空画面")
+                res = match_rule(TemplateMatcher(), frame, region, rule)
+            except Exception as exc:
+                self._warn("文字匹配测试失败：%s" % exc)
+                return
+            if res.error:
+                self._warn(res.error)
+                return
+            source_name = "输入文字" if text_source == "input" else "剪贴板匹配"
+            lines = [
+                "结果：%s" % ("命中" if res.score >= 1.0 else "未命中"),
+                "文字来源：%s" % source_name,
+                "比较方式：%s" % self.text_compare_var.get(),
+                "忽略大小写：%s" % ("是" if self.ignore_case_var.get() else "否"),
+                "目标文字：%s" % (target if text_source == "input" else "当前剪贴板"),
+                "OCR 文字：%s" % (res.ocr_text or "（未识别到文字）"),
+                "OCR 语言：%s" % (res.language or "未知"),
+                "耗时：%.1f ms" % res.elapsed_ms,
+            ]
+            messagebox.showinfo("监控图像/文字 · 文字匹配测试", "\n".join(lines), parent=self)
             return
         tpl = self._current_monitor_template()
         if not tpl:
@@ -869,20 +1065,20 @@ class EventEditorDialog(ctk.CTkToplevel):
             "位置：X=%d  Y=%d  宽=%d  高=%d" % (res.x, res.y, res.w, res.h),
             "耗时：%.1f ms" % cost_ms,
         ]
-        messagebox.showinfo("等待图像 · 匹配测试", "\n".join(lines), parent=self)
+        messagebox.showinfo("监控图像/文字 · 匹配测试", "\n".join(lines), parent=self)
 
     def _capture_monitor_template(self):
         region = self._monitor_region()
         if not region:
             self._warn("请先框选监控区域，再抓取图标")
             return
-        try:
-            frame = grab(tuple(region))
-        except Exception as exc:
-            self._warn("抓取区域失败：%s" % exc)
-            return
+        frame = getattr(self, "_monitor_preview_frame", None)
+        preview_region = list(getattr(self, "_monitor_preview_region", []) or [])
+        if frame is None or preview_region != list(region):
+            self._refresh_monitor_thumb()
+            frame = getattr(self, "_monitor_preview_frame", None)
         if frame is None or frame.size == 0:
-            self._warn("抓到空画面，请检查窗口是否最小化")
+            self._warn("画面预览不可用，请先刷新监控区域预览")
             return
         import datetime
         name = "icon_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -890,12 +1086,23 @@ class EventEditorDialog(ctk.CTkToplevel):
         def on_save(path, crop_rect=None):
             filename = Path(path).name
             self._tpl_path = "icons/%s" % filename
-            self._monitor_names = [p.name for p in sorted(ICONS_DIR.glob("*.png"))]
-            if hasattr(self, "template_menu"):
-                self.template_menu.configure(values=["（未选择）"] + self._monitor_names)
-            self.vars["template"].set(filename)
             self._template_rect = list(crop_rect or [])
-            self._refresh_tpl_thumb()
+            self._monitor_names = [p.name for p in sorted(ICONS_DIR.glob("*.png"))]
+
+            def finish_selection():
+                if not self.winfo_exists():
+                    return
+                if hasattr(self, "template_menu"):
+                    self.template_menu.configure(values=["（未选择）"] + self._monitor_names)
+                    self.template_menu.set(filename)
+                self.vars["template"].set(filename)
+                self._refresh_tpl_thumb()
+                try:
+                    self.template_menu.update_idletasks()
+                    self.tpl_thumb_label.update_idletasks()
+                except Exception:
+                    pass
+            self.after(30, finish_selection)
 
         IconCropDialog(self, frame, region, name, default_crop=None, on_save=on_save)
 
@@ -1036,21 +1243,10 @@ class EventEditorDialog(ctk.CTkToplevel):
     def _build_events(self, kind: str, delay: float) -> list[dict] | None:
         if kind == KIND_CLICK:
             button = dict((cn, en) for cn, en in BUTTONS)[self.vars["button"].get()]
-            mode = self.vars["mode"].get()
-            x = int(self._num("x"))
-            y = int(self._num("y"))
-            down = {"type": "event", "event_type": "EM", "action_type": "mouse %s down" % button,
-                    "action": [x, y], "delay": delay}
-            up = {"type": "event", "event_type": "EM", "action_type": "mouse %s up" % button,
-                  "action": [x, y], "delay": 0}
-            if mode == "单击":
-                return [down, up]
-            if mode == "按下":
-                return [down]
-            # 单独编辑抬起节点时，延迟属于该节点本身，不能沿用组合单击的 0。
-            up = dict(up)
-            up["delay"] = delay
-            return [up]
+            return build_mouse_click_events(
+                button, self.vars["mode"].get(),
+                int(self._num("x")), int(self._num("y")), delay,
+                max(0, int(self._num("interval"))), max(1, int(self._num("hold"))))
 
         if kind == KIND_MOVE:
             x = int(self._num("x"))
@@ -1096,8 +1292,14 @@ class EventEditorDialog(ctk.CTkToplevel):
 
         if kind == KIND_MONITOR:
             name = self.vars["name"].get().strip() or "监控1"
+            text_mode = self.monitor_match_source_var.get() == "文字匹配"
+            text_source = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+            text_value = self.text_target_var.get()
+            if text_mode and text_source == "input" and not text_value.strip():
+                self._warn("输入文字模式必须填写目标文字")
+                return None
             tpl = self._current_monitor_template()
-            if not tpl:
+            if not text_mode and not tpl:
                 self._warn("请选择图标")
                 return None
             region = []
@@ -1106,8 +1308,11 @@ class EventEditorDialog(ctk.CTkToplevel):
             if region[2] <= 0 or region[3] <= 0:
                 self._warn("监控区域的宽和高必须大于 0")
                 return None
-            thr = max(0.05, min(0.999, float(self._num("threshold"))))
-            poll = max(20, int(self._num("poll")))
+            try:
+                thr = max(0.05, min(0.999, float(self._num("threshold"))))
+            except Exception:
+                thr = 0.85
+            poll = max(300 if text_mode else 20, int(self._num("poll")))
             run_mode = "continuous" if self.run_mode_var.get() == "保持监控" else "once"
             timeout_mode = self.time_limit_mode_var.get()
             if timeout_mode == "不限时":
@@ -1131,7 +1336,13 @@ class EventEditorDialog(ctk.CTkToplevel):
                 "timeout_actions": on_miss,
                 "rules": [{
                     "id": "r1", "name": name, "enabled": True,
-                    "templates": [tpl], "template_rect": list(getattr(self, "_template_rect", [])), "roi": [],
+                    "templates": [] if text_mode else [tpl],
+                    "template_rect": list(getattr(self, "_template_rect", [])), "roi": [],
+                    "match_source": "text" if text_mode else "image",
+                    "text_source": text_source,
+                    "text_value": text_value,
+                    "text_compare": "not_contains" if self.text_compare_var.get() == "不包含" else "contains",
+                    "ignore_case": bool(self.ignore_case_var.get()),
                     "threshold": round(thr, 3),
                     "multiscale": bool(self.multiscale_var.get()), "priority": 50,
                     "cooldown_ms": 0, "present_ms": 0, "absent_ms": 0,

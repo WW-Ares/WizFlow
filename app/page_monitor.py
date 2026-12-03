@@ -23,11 +23,13 @@ from config import ICONS_DIR, ROOT
 from . import theme
 from core.capture import (client_rect_screen, find_window, make_source,
                           window_is_fullscreen)
+from core.clipboard import read_text as read_clipboard_text
 from core.log import log
 from core.monitor import LiveMonitor, MonitorProfile, ProbeResult, annotate, crop_match, probe
 from core.monitor_rules import (DEFAULT_EXEC_POLICY, apply_exec_policy,
                                  group_to_event, match_rule, normalize_monitor_group,
-                                 resolve_rule_templates, valid_region)
+                                 resolve_rule_templates, rule_needs_clipboard,
+                                 rule_requires_template, valid_region)
 from core.screen import grab, load_image, resolve_image_path, to_ctk_image
 from core.script import list_scripts, new_script_path
 from .region_picker import RegionPicker
@@ -878,10 +880,11 @@ class MonitorPageMixin:
             enabled = bool(rule.get("enabled", True))
             resident = bool(rule.get("resident", False))
             tag = "disabled" if not enabled else ("resident" if resident else "normal")
+            text_rule = not rule_requires_template(rule)
             insert_tree_row(
                 self.rules_tree, "", "end", iid=rid,
-                values=("%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 50)),
-                        "已停用" if not enabled else ("未常驻" if not resident else "等待检测"),
+                values=("%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 5)),
+                        "已停用" if not enabled else ("未常驻" if not resident else ("文字匹配" if text_rule else "等待检测")),
                         self._rule_action_text(rule, action_summary),
                         "⋯"),
                 tags=(tag,))
@@ -1266,36 +1269,56 @@ class MonitorPageMixin:
             frame = source.grab(region)
             from core.monitor_rules import match_rule
             results = []
+            clipboard_text = None
+            clipboard_loaded = False
             for rule in group.get("rules", []):
                 name = str(rule.get("name", "规则"))
+                text_rule = not rule_requires_template(rule)
                 templates = rule.get("templates") or rule.get("template")
-                if not templates:
+                if not text_rule and not templates:
                     results.append({"name": name, "status": "跳过", "score": None,
                                     "threshold": float(rule.get("threshold", 0.85)),
                                     "detail": "未配置图标"})
                     continue
-                threshold = float(rule.get("threshold", 0.85))
+                if rule_needs_clipboard(rule) and not clipboard_loaded:
+                    clipboard_text = read_clipboard_text()
+                    clipboard_loaded = True
+                threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85))
                 res = match_rule(self.matcher, frame, region,
-                                 resolve_rule_templates(rule, (ROOT,)), origin)
+                                 resolve_rule_templates(rule, (ROOT,)), origin,
+                                 clipboard_text=clipboard_text)
+                if res.error:
+                    results.append({"name": name, "status": "错误", "score": 0.0,
+                                    "threshold": threshold, "detail": res.error})
+                    continue
                 matched = res.score >= threshold
+                detail = ""
+                if text_rule:
+                    detail = "OCR：%s" % (res.ocr_text[:100] if res.ocr_text else "未识别到文字")
                 results.append({"name": name,
                                 "status": "命中" if matched else "未命中",
                                 "score": float(res.score), "threshold": threshold,
-                                "detail": ""})
+                                "detail": detail})
             if not results:
                 self._toast("没有可测试的规则", "warn")
                 return
             hit = sum(1 for r in results if r["status"] == "命中")
             miss = sum(1 for r in results if r["status"] == "未命中")
             skipped = sum(1 for r in results if r["status"] == "跳过")
+            errors = sum(1 for r in results if r["status"] == "错误")
             summary = "命中 %d 条，未命中 %d 条" % (hit, miss)
             if skipped:
                 summary += "，跳过 %d 条" % skipped
+            if errors:
+                summary += "，错误 %d 条" % errors
             self._toast("测试完成：" + summary, "ok" if not miss else "warn")
             detail_lines = []
             for item in results:
-                if item["status"] == "跳过":
+                if item["status"] in ("跳过", "错误"):
                     detail_lines.append("%s  %s（%s）" %
+                                        (item["status"], item["name"], item["detail"]))
+                elif item["detail"]:
+                    detail_lines.append("%s  %s  %s" %
                                         (item["status"], item["name"], item["detail"]))
                 else:
                     detail_lines.append("%s  %s  匹配度 %.3f  阈值 %.3f" %
@@ -1643,6 +1666,7 @@ class MonitorPageMixin:
             source = make_source(self.multi_group)
             origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
             last_emit = 0.0
+            last_text_at = {}
             while not stop.is_set():
                 try:
                     frame = source.grab(region)
@@ -1650,13 +1674,27 @@ class MonitorPageMixin:
                     stop.wait(0.5)
                     continue
                 vis = frame.copy()
+                clipboard_text = None
+                clipboard_loaded = False
                 for rule in self._rules():
-                    if not rule.get("enabled", True) or not (rule.get("templates") or rule.get("template")):
+                    text_rule = not rule_requires_template(rule)
+                    if not rule.get("enabled", True) or (not text_rule and not (rule.get("templates") or rule.get("template"))):
                         continue
+                    rid = str(rule.get("id", ""))
+                    now_rule = time.monotonic()
+                    if text_rule and now_rule - last_text_at.get(rid, 0.0) < 0.8:
+                        continue
+                    if text_rule:
+                        last_text_at[rid] = now_rule
+                    if rule_needs_clipboard(rule) and not clipboard_loaded:
+                        clipboard_text = read_clipboard_text()
+                        clipboard_loaded = True
                     try:
                         res = match_rule(self.matcher, frame, region,
-                                         resolve_rule_templates(rule, (ROOT,)), origin)
-                        if res.score >= float(rule.get("threshold", 0.85)):
+                                         resolve_rule_templates(rule, (ROOT,)), origin,
+                                         clipboard_text=clipboard_text)
+                        threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85))
+                        if not res.error and res.score >= threshold:
                             x = int(res.x) - region[0]
                             y = int(res.y) - region[1]
                             cv2.rectangle(vis, (x, y), (x + res.w, y + res.h),

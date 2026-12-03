@@ -7,6 +7,7 @@ from pathlib import Path
 from .actions import ActionContext, execute_actions
 from .log import log
 from .capture import make_source
+from .clipboard import read_text as read_clipboard_text
 from .screen import MatchResult, TemplateMatcher, grab, resolve_image_path
 from .rule_eval import (INPUT_ACTION_TYPES, GroupRuntime, PresenceTracker,
                         RuleState, RuleView, actions_have_input, can_fire, commit,
@@ -20,9 +21,14 @@ DEFAULTS_RULE = {
     "template_rect": [],
     "region": [],
     "roi": [],
+    "match_source": "image",
+    "text_source": "clipboard",
+    "text_value": "",
+    "text_compare": "contains",
+    "ignore_case": True,
     "threshold": 0.85,
     "multiscale": False,
-    "priority": 50,
+    "priority": 5,
     "cooldown_ms": 1000,
     "miss_cooldown_ms": 1000,
     "present_ms": 300,
@@ -73,11 +79,34 @@ def _f(v, d=0.0):
         return d
 
 
+def normalize_priority(value, default: int = 5) -> int:
+    number = _i(value, default)
+    if 1 <= number <= 10:
+        return number
+    if number <= 0:
+        return 1
+    return max(1, min(10, int(round(number / 10.0))))
+
+
 def valid_region(rect) -> bool:
     try:
         return (len(rect) >= 4 and int(rect[2]) > 0 and int(rect[3]) > 0)
     except Exception:
         return False
+
+
+def rule_match_source(rule: dict) -> str:
+    source = str((rule or {}).get("match_source", "image") or "image").lower()
+    return "text" if source == "text" else "image"
+
+
+def rule_requires_template(rule: dict) -> bool:
+    return rule_match_source(rule) != "text"
+
+
+def rule_needs_clipboard(rule: dict) -> bool:
+    return (rule_match_source(rule) == "text" and
+            str(rule.get("text_source", "clipboard") or "clipboard").lower() != "input")
 
 
 def union_regions(regions) -> list[int]:
@@ -153,9 +182,14 @@ def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
     rule_region = [_i(v) for v in (d.get("region") or [])][:4]
     out["region"] = rule_region if valid_region(rule_region) else []
     out["roi"] = [_i(v) for v in (d.get("roi") or [])][:4]
+    out["match_source"] = rule_match_source(d)
+    out["text_source"] = "input" if str(d.get("text_source", "clipboard")).lower() == "input" else "clipboard"
+    out["text_value"] = str(d.get("text_value", "") or "")[:4096]
+    out["text_compare"] = "not_contains" if str(d.get("text_compare", "contains")).lower() == "not_contains" else "contains"
+    out["ignore_case"] = bool(d.get("ignore_case", True))
     out["threshold"] = max(0.1, min(0.999, _f(d.get("threshold", 0.85), 0.85)))
     out["multiscale"] = bool(d.get("multiscale", False))
-    out["priority"] = _i(d.get("priority", 50), 50)
+    out["priority"] = normalize_priority(d.get("priority", 5), 5)
     out["cooldown_ms"] = max(0, _i(d.get("cooldown_ms", 1000), 1000))
     out["miss_cooldown_ms"] = max(0, _i(d.get("miss_cooldown_ms", out["cooldown_ms"]),
                                        out["cooldown_ms"]))
@@ -322,11 +356,9 @@ def rule_has_template(rule: dict, base_dirs=()) -> bool:
     return False
 
 
-def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0)) -> MatchResult:
+def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0),
+               clipboard_text: str | None = None) -> MatchResult:
     ox, oy = int(origin[0]), int(origin[1])
-    tpls = rule_templates(rule)
-    if not tpls:
-        return MatchResult()
     x, y, w, h = [int(v) for v in region]
     rule_region = rule.get("region") or []
     if valid_region(rule_region):
@@ -342,9 +374,16 @@ def match_rule(matcher: TemplateMatcher, frame, region, rule, origin=(0, 0)) -> 
     rw = min(aw, frame.shape[1] - rx)
     rh = min(ah, frame.shape[0] - ry)
     if rw <= 0 or rh <= 0:
-        return MatchResult()
+        return MatchResult(error="监控区域无效")
     sub = frame[ry:ry + rh, rx:rx + rw]
     base_x, base_y = x + rx + ox, y + ry + oy
+    if rule_match_source(rule) == "text":
+        from .text_match import match_text_rule
+        return match_text_rule(sub, base_x, base_y, rule, clipboard_text,
+                               (base_x, base_y, rw, rh))
+    tpls = rule_templates(rule)
+    if not tpls:
+        return MatchResult(error="未选择图标模板")
     best = MatchResult()
     for tpl in tpls:
         res = matcher.find(sub, tpl, rule["threshold"], rule["multiscale"])
@@ -394,7 +433,7 @@ class MonitorEngine:
         rules = []
         for raw in group["rules"]:
             rr = resolve_rule_templates(raw, (script_dir,))
-            if not rule_has_template(rr):
+            if rule_requires_template(rr) and not rule_has_template(rr):
                 msg = "图标模板缺失：%s" % rr.get("name", rr.get("id", "规则"))
                 on_status(msg, None)
                 return ("error", "no_template")
@@ -417,6 +456,8 @@ class MonitorEngine:
             ARBITER.claim(owner_id, set().union(*(ARBITER.keys_for_rule(r) for r in rules)))
         states = {r["id"]: RuleState() for r in rules}
         results = {r["id"]: MatchResult() for r in rules}
+        clipboard_text = None
+        clipboard_loaded = False
         runtime = GroupRuntime()
         tracker = PresenceTracker()
         policy = group.get("exec_policy") or exec_policy_from_group(group)
@@ -467,7 +508,19 @@ class MonitorEngine:
                     results[rid] = MatchResult()
                     continue
                 try:
-                    res = match_rule(self.matcher, frame, region, rule, origin)
+                    if rule_needs_clipboard(rule) and not clipboard_loaded:
+                        clipboard_text = read_clipboard_text()
+                        clipboard_loaded = True
+                    if str(rule.get("match_source", "image")) == "text":
+                        res = match_rule(self.matcher, frame, region, rule, origin,
+                                         clipboard_text=clipboard_text)
+                    else:
+                        res = match_rule(self.matcher, frame, region, rule, origin)
+                    if res.error:
+                        st.error = res.error
+                        st.next_due = now + 0.2
+                        results[rid] = res
+                        continue
                 except Exception as exc:
                     on_status("规则匹配失败：%s" % rule.get("name", rid), None)
                     log("规则匹配失败 %s: %s" % (rule.get("name", rid), exc), "WARN")
@@ -527,7 +580,7 @@ class MonitorEngine:
                 exhausted = bool(present and not fire_ok and
                                  int(rule.get("fires_per_present", 1) or 1) > 0 and
                                  st.presence_fires >= int(rule.get("fires_per_present", 1) or 1))
-                views[rid] = RuleView(rid=rid, priority=int(rule.get("priority", 50) or 50),
+                views[rid] = RuleView(rid=rid, priority=int(rule.get("priority", 5) or 5),
                                       order=rules.index(rule), present=present,
                                       can_fire=fire_ok, score=float(st.score),
                                       presence_exhausted=exhausted)
@@ -548,7 +601,11 @@ class MonitorEngine:
                         checked = {}
                         ok = True
                         for r in members:
-                            fr = match_rule(self.matcher, f2, region, r, origin)
+                            if str(r.get("match_source", "image")) == "text":
+                                fr = match_rule(self.matcher, f2, region, r, origin,
+                                                clipboard_text=clipboard_text)
+                            else:
+                                fr = match_rule(self.matcher, f2, region, r, origin)
                             checked[r["id"]] = fr
                             if fr.score < r["threshold"]:
                                 ok = False

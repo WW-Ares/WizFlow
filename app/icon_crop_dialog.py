@@ -303,13 +303,16 @@ class IconCropDialog(CleanToplevel):
             self.size_label.configure(text="保存失败：%s" % exc)
             return
         rect = [x, y, w, h]
+        # CleanToplevel.destroy() clears callback references, so keep the
+        # callback locally before closing and invoke it afterwards.
+        on_save = self.on_save
         try:
             self.grab_release()
         except Exception:
             pass
         self.destroy()
-        if self.on_save:
-            self.on_save(path, rect)
+        if on_save:
+            on_save(path, rect)
 
     def _cancel(self):
         try:

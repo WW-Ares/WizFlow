@@ -8,10 +8,10 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-from config import APP_VERSION, CONFIG_FILE, ICONS_DIR, LOGS_DIR, ROOT
+from config import APP_VERSION, ROOT
 from core.hotkeys import hotkey_conflicts, normalize_hotkey
 from . import theme
-from .widgets import Card, KeyCaptureEntry, Tooltip, label, native_label
+from .widgets import Card, KeyCaptureEntry, label, native_label
 
 
 class SettingsPageMixin:
@@ -42,13 +42,13 @@ class SettingsPageMixin:
                 self._build_settings_hotkey_section(page)
             except Exception:
                 self._log_settings_build_error("热键", traceback.format_exc())
-            self.after(80, step_paths)
+            self.after(80, step_ocr)
 
-        def step_paths():
+        def step_ocr():
             try:
-                self._build_settings_paths_section(page)
+                self._build_settings_ocr_section(page)
             except Exception:
-                self._log_settings_build_error("路径", traceback.format_exc())
+                self._log_settings_build_error("OCR", traceback.format_exc())
             self.after(80, step_keep)
 
         def step_keep():
@@ -97,54 +97,61 @@ class SettingsPageMixin:
 
     def _build_settings_hotkey_section(self, page):
         toprow = self._settings_toprow
-        hk = Card(toprow, "全局热键", "应用内快捷键")
+        hk = Card(toprow, "全局热键")
         hk.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        content = ctk.CTkFrame(hk.body, fg_color="transparent")
+        content.pack(fill="both", expand=True)
+
         self.hk_vars = {}
         self.hk_entries = {}
-        for key, text in (("start_pause", "启动 / 暂停"), ("stop", "停止"), ("record", "录制")):
-            row = ctk.CTkFrame(hk.body, fg_color="transparent")
-            row.pack(fill="x", pady=2)
-            label(row, text, 11, theme.TEXT, width=100, anchor="w").pack(side="left")
+        hot_grid = ctk.CTkFrame(content, fg_color="transparent")
+        hot_grid.pack(fill="x")
+        for column in range(3):
+            hot_grid.grid_columnconfigure(column, weight=1, uniform="hotkey_cell")
+        for i, (key, text) in enumerate((
+                ("start_pause", "启动 / 暂停"), ("stop", "停止"), ("record", "录制"))):
+            cell = ctk.CTkFrame(hot_grid, fg_color=theme.CARD2, corner_radius=10)
+            cell.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 3,
+                                                              0 if i == 2 else 3))
+            label(cell, text, 9, theme.MUTED, anchor="center").pack(fill="x", pady=(7, 3))
             var = tk.StringVar(
                 value=str(self.cfg.get("hotkeys.%s" % key, "F6")).strip().upper())
             self.hk_vars[key] = var
-            ent = KeyCaptureEntry(row, var, width=120,
+            ent = KeyCaptureEntry(cell, var, width=92, height=32,
                                   on_change=lambda _v: self._check_hotkey_dup())
-            ent.pack(side="left", padx=8)
-            Tooltip(ent, "点击后按下组合键；支持 Ctrl / Alt / Shift / Win")
+            ent.pack(padx=8, pady=(0, 8))
             self.hk_entries[key] = ent
-        self._btn(hk.body, "应用热键", self._apply_hotkeys, width=96, color=theme.ACCENT,
-                  text_color="#04121f").pack(anchor="w", pady=(8, 0))
-        self.hk_hint = label(hk.body, "热键被占用时会提示；修改后需点应用。", 9)
-        self.hk_hint.pack(anchor="w", pady=(4, 0))
 
-    def _build_settings_paths_section(self, page):
+        action_row = ctk.CTkFrame(content, fg_color="transparent")
+        action_row.pack(fill="x", pady=(12, 0))
+        self._btn(action_row, "应用热键", self._apply_hotkeys, width=108,
+                  color=theme.ACCENT, text_color="#04121f").pack(anchor="center")
+        self.hk_hint = label(content, "", 8, theme.MUTED,
+                             anchor="center", justify="center", wraplength=430)
+
+    def _build_settings_ocr_section(self, page):
         toprow = self._settings_toprow
-        paths = Card(toprow, "路径与工具", "常用位置一键打开")
-        paths.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        native_label(paths.body, ROOT, 9, theme.MUTED, anchor="w", justify="left",
-              wraplength=420).pack(anchor="w")
-        native_label(paths.body, "脚本：scripts/    图标：icons/", 9, theme.MUTED,
-              anchor="w").pack(anchor="w", pady=(4, 0))
-        native_label(paths.body, "日志：logs/    配置：config.json", 9, theme.MUTED,
-              anchor="w").pack(anchor="w", pady=(2, 0))
-        btns = ctk.CTkFrame(paths.body, fg_color="transparent")
-        btns.pack(fill="x", pady=(10, 0))
-        for _c in (0, 1, 2):
-            btns.grid_columnconfigure(_c, weight=1, uniform="pbtn")
-        for i, (txt, cmd) in enumerate([
-            ("打开程序目录", lambda: os.startfile(str(ROOT))),
-            ("打开脚本目录", self._open_scripts_dir),
-            ("打开日志目录", lambda: os.startfile(str(LOGS_DIR))),
-            ("打开图标目录", lambda: os.startfile(str(ICONS_DIR))),
-            ("打开配置", lambda: os.startfile(str(CONFIG_FILE))),
-        ]):
-            col = 1 if i == 4 else i % 3
-            row = i // 3
-            span = 2 if i == 4 else 1
-            btn = self._btn(btns, txt, cmd, width=90, height=30)
-            btn.grid(row=row, column=col, columnspan=span, sticky="ew",
-                     padx=3, pady=3)
+        ocr = Card(toprow, "文字识别", "Windows OCR")
+        ocr.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        content = ctk.CTkFrame(ocr.body, fg_color="transparent")
+        content.pack(fill="both", expand=True)
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(1, weight=1)
+
+        status_row = ctk.CTkFrame(content, fg_color="transparent")
+        status_row.grid(row=0, column=0, sticky="ew")
+        self.ocr_env_status = label(status_row, "检测中…", 11, theme.MUTED, anchor="w")
+        self.ocr_env_status.pack(side="left")
+        self._btn(status_row, "刷新状态", self._refresh_ocr_status, width=88,
+                  height=28, color=theme.CARD2).pack(side="right")
+
+        detail = ctk.CTkFrame(content, fg_color=theme.BG2, corner_radius=10,
+                              border_width=1, border_color=theme.LINE)
+        detail.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        self.ocr_env_detail = label(
+            detail, "", 9, theme.MUTED, anchor="nw", justify="left", wraplength=390)
+        self.ocr_env_detail.pack(fill="both", expand=True, padx=12, pady=10)
+        self.after(30, self._refresh_ocr_status)
 
     def _build_settings_keep_section(self, page):
         keep = ctk.CTkFrame(page, fg_color="transparent")
@@ -155,15 +162,16 @@ class SettingsPageMixin:
 
     def _build_settings_parsec_section(self, page):
         keep = self._settings_keep
-        vp = Card(keep, "虚拟屏保活", "Parsec VDD · 真正多一块虚拟显示器")
+        vp = Card(keep, "虚拟屏保活")
         vp.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self.parsec_var = tk.BooleanVar(value=bool(self.cfg.get("vdisplay_parsec", False)))
         ctk.CTkSwitch(vp.body, text="启用虚拟显示器（关闭显示器后监控区域仍然有画面）",
                       variable=self.parsec_var, font=(theme.FONT, theme.fs(11)),
                       progress_color=theme.ACCENT,
                       command=self._toggle_parsec).pack(anchor="w")
-        self.parsec_status = label(vp.body, "状态：检测中…", 10, theme.TEXT)
-        self.parsec_status.pack(anchor="w", pady=(8, 4))
+        self.parsec_status = label(vp.body, "状态：检测中…", 10, theme.TEXT,
+                                   anchor="w", justify="left", wraplength=430)
+        self.parsec_status.pack(fill="x", pady=(8, 4))
         row = ctk.CTkFrame(vp.body, fg_color="transparent")
         row.pack(fill="x", pady=(4, 0))
         self._btn(row, "安装驱动", self._install_driver, width=84,
@@ -172,28 +180,33 @@ class SettingsPageMixin:
         self._btn(row, "清理残留", self._cleanup_parsec_residual, width=84).pack(side="left")
         self._btn(row, "刷新状态", self._refresh_parsec_status, width=84).pack(side="left", padx=6)
         self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left")
-        native_label(vp.body, "驱动随软件打包（MIT，已签名），首次启用会弹一次 UAC 管理员授权。", 9).pack(
-            anchor="w", pady=(8, 0))
-        native_label(vp.body, "原理：创建一块 Parsec 虚拟显示器并以 50ms 心跳保活。", 9).pack(anchor="w")
+        native_label(
+            vp.body,
+            "适用于关闭显示器后，远程画面因系统检测不到真实显示器而中断、无法继续监控的情况。",
+            9, theme.MUTED, anchor="w", justify="left", wraplength=430,
+        ).pack(fill="x", pady=(2, 0))
 
     def _build_settings_vd_section(self, page):
         keep = self._settings_keep
-        vd = Card(keep, "会话保活", "内置兜底 · 无需驱动")
+        vd = Card(keep, "会话保活")
         vd.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self.vd_var = tk.BooleanVar(value=bool(self.cfg.get("vdisplay", False)))
         ctk.CTkSwitch(vd.body, text="阻止睡眠 / 熄屏 / 屏保，空闲时微动鼠标",
                       variable=self.vd_var, font=(theme.FONT, theme.fs(11)),
                       progress_color=theme.ACCENT,
                       command=self._toggle_vdisplay).pack(anchor="w")
-        self.vd_status = label(vd.body, "状态：未启用", 10, theme.TEXT)
-        self.vd_status.pack(anchor="w", pady=(8, 4))
+        self.vd_status = label(vd.body, "状态：未启用", 10, theme.TEXT,
+                               anchor="w", justify="left", wraplength=430)
+        self.vd_status.pack(fill="x", pady=(8, 4))
         row = ctk.CTkFrame(vd.body, fg_color="transparent")
         row.pack(fill="x", pady=(4, 0))
         self._btn(row, "刷新状态", self._refresh_vd_status, width=84).pack(side="left")
         self._btn(row, "立即关闭", self._force_vd_off, width=84).pack(side="left", padx=6)
-        native_label(vd.body, "纯 Windows API：SetThreadExecutionState + 空闲输入微动。", 9).pack(
-            anchor="w", pady=(8, 0))
-        native_label(vd.body, "组策略强制锁屏时无法绕过。", 9).pack(anchor="w")
+        native_label(
+            vd.body,
+            "适合显示器保持开启、长时间进行后台监控时，避免因键鼠长时间无操作而触发锁屏、息屏或屏保。",
+            9, theme.MUTED, anchor="w", justify="left", wraplength=430,
+        ).pack(fill="x", pady=(8, 0))
 
     def _build_settings_about_section(self, page):
         about = Card(page, "关于 WizFlow", "项目介绍")
@@ -299,6 +312,25 @@ class SettingsPageMixin:
         except Exception as exc:
             self._toast("打开项目主页失败：%s" % exc, "warn")
 
+    def _refresh_ocr_status(self):
+        try:
+            from core.ocr import status as ocr_status
+            st = ocr_status()
+        except Exception as exc:
+            st = {"available": False, "languages": [], "error": str(exc)}
+        if st.get("available"):
+            langs = "、".join(st.get("languages") or [])
+            self.ocr_env_status.configure(text="● 可用", text_color=theme.OK)
+            self.ocr_env_detail.configure(
+                text="后端：Windows 原生 OCR\n语言：%s\n用于剪贴板 / 输入文字匹配。" % langs,
+                text_color=theme.MUTED)
+        else:
+            self.ocr_env_status.configure(text="● 不可用", text_color=theme.WARN)
+            self.ocr_env_detail.configure(
+                text="%s\n请安装对应的 Windows OCR 语言包。" %
+                     st.get("error", "缺少 OCR 语言包"),
+                text_color=theme.MUTED)
+
     def _check_hotkey_dup(self):
         names = {"start_pause": "启动/暂停", "stop": "停止", "record": "录制"}
         vals = {k: normalize_hotkey(v.get()) for k, v in self.hk_vars.items()}
@@ -314,9 +346,11 @@ class SettingsPageMixin:
                 text = "；".join("%s 同时用于 %s" % (k, "、".join(ns))
                                  for k, ns in dup.items())
                 self.hk_hint.configure(text="热键冲突：" + text, text_color=theme.DANGER)
+                if not self.hk_hint.winfo_manager():
+                    self.hk_hint.pack(fill="x", pady=(6, 0))
             else:
-                self.hk_hint.configure(text="热键被占用时会提示；修改后需点应用。",
-                                       text_color=theme.MUTED)
+                self.hk_hint.configure(text="", text_color=theme.MUTED)
+                self.hk_hint.pack_forget()
         except Exception:
             pass
 

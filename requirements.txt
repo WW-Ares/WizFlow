@@ -8,4 +8,8 @@ pywin32>=306
 json5>=0.9.10
 pystray>=0.19.5
 windows-capture>=2.0.1
-
+winrt-runtime>=4.2.1
+winrt-Windows.Media.Ocr>=4.0.0
+winrt-Windows.Graphics.Imaging>=4.0.0
+winrt-Windows.Storage.Streams>=4.0.0
+winrt-Windows.Globalization>=4.0.0

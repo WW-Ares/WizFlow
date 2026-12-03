@@ -1697,6 +1697,92 @@ def test_mouse_click_modes_include_double_and_long_press():
     return "mouse click modes + long press ok"
 
 
+def test_text_match_contains_and_not_contains():
+    from unittest.mock import patch
+    from core.monitor_rules import match_rule, normalize_rule
+    from core.ocr import OcrLine, OcrResult
+    from core.text_match import normalize_text
+
+    assert normalize_text(" Zhang  三：AB12x\n", True) == "zhang三:ab12x"
+    frame = np.zeros((80, 200, 3), np.uint8)
+    region = [10, 20, 200, 80]
+    ocr_result = OcrResult(
+        "Name: ALICE  ID: AB12X",
+        [OcrLine("Name: ALICE  ID: AB12X", 5, 6, 120, 24)],
+        "zh-Hans-CN", 5.0,
+    )
+    rule = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "input",
+        "text_value": "alice", "text_compare": "contains", "ignore_case": True,
+        "threshold": 0.85,
+    })
+    with patch("core.text_match.recognize", return_value=ocr_result):
+        res = match_rule(TemplateMatcher(), frame, region, rule)
+    assert res.score == 1.0 and not res.error, res
+    assert res.ocr_text.startswith("Name: ALICE"), res.ocr_text
+    assert (res.x, res.y, res.w, res.h) == (15, 26, 120, 24), res.rect
+
+    missing = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "input",
+        "text_value": "bob", "text_compare": "not_contains", "ignore_case": True,
+    })
+    with patch("core.text_match.recognize", return_value=ocr_result):
+        res = match_rule(TemplateMatcher(), frame, region, missing)
+    assert res.score == 1.0, res
+    assert res.rect == (10, 20, 200, 80), res.rect
+
+    clip = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "clipboard",
+        "text_compare": "contains", "ignore_case": True,
+    })
+    with patch("core.text_match.read_clipboard_text", return_value="ALICE"),          patch("core.text_match.recognize", return_value=ocr_result):
+        res = match_rule(TemplateMatcher(), frame, region, clip)
+    assert res.score == 1.0, res
+    with patch("core.text_match.read_clipboard_text", return_value=None),          patch("core.text_match.recognize", return_value=ocr_result):
+        res = match_rule(TemplateMatcher(), frame, region, clip)
+    assert res.error and "剪贴板" in res.error, res
+
+    code_rule = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "input",
+        "text_value": "AB1234567", "text_compare": "contains", "ignore_case": True,
+    })
+    code_ocr = OcrResult("ID: ABI 234567", [], "zh-Hans-CN", 3.0)
+    with patch("core.text_match.recognize", return_value=code_ocr):
+        res = match_rule(TemplateMatcher(), frame, region, code_rule)
+    assert res.score == 1.0, res
+    defaults = normalize_rule({})
+    assert defaults["match_source"] == "image"
+    assert defaults["text_source"] == "clipboard"
+    assert defaults["ignore_case"] is True
+    return "text contains/not_contains + clipboard + OCR confusable ok"
+
+
+def test_event_mouse_click_sequences():
+    from app.event_editor import build_mouse_click_events
+    single = build_mouse_click_events("left", "单击", 10, 20, 5)
+    double = build_mouse_click_events("left", "双击", 10, 20, 5, 70, 1000)
+    triple = build_mouse_click_events("left", "三击", 10, 20, 5, 70, 1000)
+    long_press = build_mouse_click_events("left", "长按", 10, 20, 5, 70, 1200)
+    assert len(single) == 2 and len(double) == 4 and len(triple) == 6
+    assert [e["delay"] for e in double] == [5, 0, 70, 0]
+    assert long_press[0]["action_type"] == "mouse left down"
+    assert long_press[1]["action_type"] == "mouse left up"
+    assert long_press[1]["delay"] == 1200
+    return "event click single/double/triple/long sequences ok"
+
+
+def test_rule_priority_1_to_10_migration():
+    from core.monitor_rules import normalize_priority, normalize_rule
+    assert normalize_priority(1) == 1
+    assert normalize_priority(10) == 10
+    assert normalize_priority(0) == 1
+    assert normalize_priority(50) == 5
+    assert normalize_priority(90) == 9
+    assert normalize_priority(100) == 10
+    assert normalize_rule({"priority": 50})["priority"] == 5
+    return "rule priority 1-10 migration ok"
+
+
 def test_native_label_pixel_font():
     from unittest.mock import patch
     import app.widgets as widgets
@@ -1740,6 +1826,9 @@ def main():
              test_rule_regions_are_independent_and_compacted,
              test_match_rule_uses_own_region_crop,
              test_mouse_click_modes_include_double_and_long_press,
+             test_text_match_contains_and_not_contains,
+             test_event_mouse_click_sequences,
+             test_rule_priority_1_to_10_migration,
              test_native_label_pixel_font]
     failed = 0
     for fn in tests:
