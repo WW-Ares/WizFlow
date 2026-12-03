@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "WizFlow"
 APP_ID = "WizFlow.Desktop"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.2"
 
 
 def app_dir() -> Path:
@@ -21,12 +21,14 @@ def app_dir() -> Path:
 
 
 ROOT = app_dir()
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", str(ROOT)))
 CONFIG_FILE = ROOT / "config.json"
 SCRIPTS_DIR = ROOT / "scripts"
 ICONS_DIR = ROOT / "icons"
 LOGS_DIR = ROOT / "logs"
-ASSETS_DIR = ROOT / "assets"
-BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", str(ROOT)))
+ASSETS_DIR = (BUNDLE_DIR / "assets") if IS_FROZEN else (ROOT / "assets")
+OCR_MODELS_DIR = ROOT / "ocr_models"
 
 
 def asset_path(name: str) -> Path:
@@ -36,8 +38,10 @@ def asset_path(name: str) -> Path:
         return bundled
     return ROOT / "assets" / name
 
-for _d in (SCRIPTS_DIR, ICONS_DIR, LOGS_DIR, ASSETS_DIR):
+for _d in (SCRIPTS_DIR, ICONS_DIR, LOGS_DIR, OCR_MODELS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+if not IS_FROZEN:
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 DEFAULTS = {
@@ -49,6 +53,13 @@ DEFAULTS = {
     "vdisplay": False,
     "vdisplay_parsec": False,
     "pause_rules_on_play": True,
+    "ocr": {
+        "model_size": "small",
+        "thread_mode": "auto",
+        "manual_threads": 0,
+        "acceleration_mode": "auto",
+        "manual_backend": "cpu",
+    },
     "hud": {"enabled": True, "x": 0, "y": 0, "saved": False,
             "alpha": 1.0, "click_through": False},
     "keep_awake": True,

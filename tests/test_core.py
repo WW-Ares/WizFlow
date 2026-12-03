@@ -1783,6 +1783,76 @@ def test_rule_priority_1_to_10_migration():
     return "rule priority 1-10 migration ok"
 
 
+def test_ocr_model_switching():
+    from core.ocr import configure_model_size, current_model_size, status
+    assert configure_model_size("medium") == "medium"
+    assert current_model_size() == "medium"
+    assert status()["models"]["recognizer"] == "PP-OCRv6 Medium 识别"
+    assert configure_model_size("small") == "small"
+    assert status()["models"]["recognizer"] == "PP-OCRv6 Small 识别"
+    return "RapidOCR Small/Medium switch ok"
+
+
+def test_ocr_medium_model_links():
+    from unittest.mock import patch
+    from core.ocr import MEDIUM_MODEL_URL, OFFICIAL_MODELS_URL
+    from app.page_settings import SettingsPageMixin
+
+    assert "PP-OCRv6_rec_medium.onnx" in MEDIUM_MODEL_URL
+    assert "PaddlePaddle/PP-OCRv6" in OFFICIAL_MODELS_URL
+    readme = Path(__file__).resolve().parents[1] / "ocr_models" / "README.md"
+    content = readme.read_text(encoding="utf-8")
+    assert MEDIUM_MODEL_URL in content
+    assert OFFICIAL_MODELS_URL in content
+
+    class Dummy:
+        def _toast(self, *_args, **_kwargs):
+            pass
+
+    with patch("webbrowser.open", return_value=True) as opened:
+        SettingsPageMixin._download_ocr_medium_model(Dummy())
+    opened.assert_called_once_with(MEDIUM_MODEL_URL)
+    return "Medium browser links + README ok"
+
+
+def test_ocr_runtime_policy():
+    from core.ocr import (OCR_MAX_ATTEMPTS, OCR_TASK_TIMEOUT_S, available_backends,
+                          model_directory, normalize_backend)
+    from core.ocr_hardware import directml_os_supported, recommended_threads
+    assert 10 <= OCR_TASK_TIMEOUT_S <= 30
+    assert OCR_MAX_ATTEMPTS >= 2
+    assert "cpu" in available_backends()
+    assert normalize_backend("DML") == "directml"
+    assert normalize_backend("unknown") == "cpu"
+    assert model_directory().name == "ocr_models"
+    assert recommended_threads(4, 2) >= 2
+    assert recommended_threads(20, 10) >= 6
+    assert directml_os_supported(17763) is False
+    assert directml_os_supported(19045) is True
+    return "OCR timeout policy + hardware rules + model directory ok"
+
+
+def test_ocr_split_chinese_mark_merge():
+    from core.ocr import OcrLine, _merge_split_chinese_marks
+    lines = [
+        OcrLine("显示远控窗", 39, 17, 88, 25, 0.999),
+        OcrLine("■", 124, 23, 11, 12, 0.62),
+    ]
+    merged = _merge_split_chinese_marks(lines)
+    assert len(merged) == 1
+    assert merged[0].text == "显示远控窗口"
+    return "RapidOCR split Chinese mark merge ok"
+
+
+def test_rule_note_preserved():
+    from core.monitor_rules import normalize_rule
+    rule = normalize_rule({"name": "带备注规则", "note": "用于值班巡检说明"})
+    assert rule["name"] == "带备注规则"
+    assert rule["note"] == "用于值班巡检说明"
+    assert normalize_rule({})["note"] == ""
+    return "rule note roundtrip ok"
+
+
 def test_native_label_pixel_font():
     from unittest.mock import patch
     import app.widgets as widgets
@@ -1829,6 +1899,11 @@ def main():
              test_text_match_contains_and_not_contains,
              test_event_mouse_click_sequences,
              test_rule_priority_1_to_10_migration,
+             test_rule_note_preserved,
+             test_ocr_split_chinese_mark_merge,
+             test_ocr_runtime_policy,
+             test_ocr_medium_model_links,
+             test_ocr_model_switching,
              test_native_label_pixel_font]
     failed = 0
     for fn in tests:

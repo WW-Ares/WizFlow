@@ -5,12 +5,14 @@ import os
 import threading
 import traceback
 import tkinter as tk
+from tkinter import messagebox
 
 import customtkinter as ctk
 
 from config import APP_VERSION, ROOT
 from core.hotkeys import hotkey_conflicts, normalize_hotkey
 from . import theme
+from .async_task import BackgroundTask
 from .widgets import Card, KeyCaptureEntry, label, native_label
 
 
@@ -90,7 +92,7 @@ class SettingsPageMixin:
 
     def _build_settings_top_section(self, page):
         toprow = ctk.CTkFrame(page, fg_color="transparent")
-        toprow.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        toprow.grid(row=0, column=0, sticky="ew", pady=(0, 2))
         toprow.grid_columnconfigure(0, weight=1, uniform="top")
         toprow.grid_columnconfigure(1, weight=1, uniform="top")
         self._settings_toprow = toprow
@@ -131,31 +133,142 @@ class SettingsPageMixin:
 
     def _build_settings_ocr_section(self, page):
         toprow = self._settings_toprow
-        ocr = Card(toprow, "文字识别", "Windows OCR")
+        ocr = Card(toprow, "文字识别")
         ocr.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._ocr_card = ocr
         content = ctk.CTkFrame(ocr.body, fg_color="transparent")
         content.pack(fill="both", expand=True)
         content.grid_columnconfigure(0, weight=1)
-        content.grid_rowconfigure(1, weight=1)
+        content.grid_rowconfigure(2, weight=1)
 
         status_row = ctk.CTkFrame(content, fg_color="transparent")
         status_row.grid(row=0, column=0, sticky="ew")
-        self.ocr_env_status = label(status_row, "检测中…", 11, theme.MUTED, anchor="w")
+        self.ocr_env_status = label(status_row, "检测中…", 10, theme.MUTED, anchor="w")
         self.ocr_env_status.pack(side="left")
-        self._btn(status_row, "刷新状态", self._refresh_ocr_status, width=88,
-                  height=28, color=theme.CARD2).pack(side="right")
+        self.ocr_download_button = self._btn(
+            status_row, "", self._download_ocr_medium_model,
+            width=72, height=24, color="transparent", text_color=theme.ACCENT)
+        self.ocr_download_button.pack(side="left", padx=(8, 0))
+        self._btn(status_row, "刷新", self._refresh_ocr_status, width=52,
+                  height=24, color=theme.CARD2).pack(side="right")
+        self.ocr_test_button = self._btn(
+            status_row, "识别检测", self._run_ocr_self_test, width=76,
+            height=24, color=theme.PURPLE, text_color="white")
+        self.ocr_test_button.pack(side="right", padx=(0, 5))
+        self._btn(status_row, "模型目录", self._open_ocr_model_dir, width=68,
+                  height=24, color=theme.CARD2).pack(side="right", padx=(0, 5))
+
+        controls = ctk.CTkFrame(content, fg_color="transparent")
+        controls.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        controls.grid_columnconfigure(0, weight=2)
+        controls.grid_columnconfigure(1, weight=1)
+        controls.grid_columnconfigure(2, weight=1)
+        controls.grid_columnconfigure(3, weight=1)
+
+        def field_label(parent, text, column):
+            label(parent, text, 8, theme.MUTED, anchor="w").grid(
+                row=0, column=column, sticky="w", pady=(0, 1))
+
+        from core.ocr import available_backends
+        from core.ocr_hardware import cpu_capacity
+        profile = cpu_capacity()
+        logical = max(1, int(profile.get("logical_threads") or 4))
+        recommended = int(profile.get("recommended_threads") or 4)
+
+        saved_model = str(self.cfg.get("ocr.model_size", "small") or "small").lower()
+        self.ocr_model_var = tk.StringVar(
+            value="Medium（可选）" if saved_model == "medium" else "Small（内置）")
+        field_label(controls, "模型", 0)
+        self.ocr_model_menu = ctk.CTkOptionMenu(
+            controls, variable=self.ocr_model_var,
+            values=["Small（内置）", "Medium（可选）"],
+            height=24, fg_color=theme.CARD, button_color=theme.LINE,
+            dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(8)),
+            command=self._change_ocr_model_size)
+        self.ocr_model_menu.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+
+        candidates = sorted({2, 4, 6, 8, 12, 16, recommended,
+                             int(self.cfg.get("ocr.manual_threads", 0) or 0)})
+        candidates = [value for value in candidates if 1 <= value <= logical]
+        if not candidates:
+            candidates = [1]
+        saved_threads = int(self.cfg.get("ocr.manual_threads", 0) or recommended)
+        if saved_threads not in candidates:
+            saved_threads = recommended if recommended in candidates else candidates[-1]
+        self.ocr_thread_values = {("%d 线程" % value): value for value in candidates}
+        self._ocr_saved_thread_label = "%d 线程" % saved_threads
+
+        backends = available_backends()
+        backend_labels = {"cpu": "CPU", "directml": "DirectML"}
+        backend_values = [backend_labels[value] for value in backends]
+        saved_backend = str(self.cfg.get("ocr.manual_backend", "cpu") or "cpu").lower()
+        saved_backend = "directml" if saved_backend in ("directml", "dml") else "cpu"
+        self.ocr_backend_values = {backend_labels[value]: value for value in backends}
+        if saved_backend not in backends:
+            saved_backend = "cpu"
+        self._ocr_saved_backend_label = backend_labels[saved_backend]
+
+        auto_mode = (str(self.cfg.get("ocr.thread_mode", "auto")) != "manual" and
+                     str(self.cfg.get("ocr.acceleration_mode", "auto")) != "manual")
+        self.ocr_auto_var = tk.BooleanVar(value=auto_mode)
+        self.ocr_thread_count_var = tk.StringVar(
+            value="自动" if auto_mode else self._ocr_saved_thread_label)
+        self.ocr_backend_var = tk.StringVar(
+            value="自动" if auto_mode else self._ocr_saved_backend_label)
+
+        field_label(controls, "推理线程", 1)
+        self.ocr_thread_count_menu = ctk.CTkOptionMenu(
+            controls, variable=self.ocr_thread_count_var,
+            values=["自动"] + list(self.ocr_thread_values),
+            height=24, fg_color=theme.CARD, button_color=theme.LINE,
+            dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(8)),
+            command=lambda _v: self._save_ocr_runtime_settings())
+        self.ocr_thread_count_menu.grid(row=1, column=1, sticky="ew", padx=(0, 8))
+
+        field_label(controls, "硬件加速", 2)
+        self.ocr_backend_menu = ctk.CTkOptionMenu(
+            controls, variable=self.ocr_backend_var,
+            values=["自动"] + backend_values,
+            height=24, fg_color=theme.CARD, button_color=theme.LINE,
+            dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(8)),
+            command=lambda _v: self._save_ocr_runtime_settings())
+        self.ocr_backend_menu.grid(row=1, column=2, sticky="ew", padx=(0, 8))
+
+        field_label(controls, "自动模式", 3)
+        self.ocr_auto_switch = ctk.CTkSwitch(
+            controls, text="", variable=self.ocr_auto_var, width=48,
+            progress_color=theme.ACCENT, command=self._change_ocr_auto_mode)
+        self.ocr_auto_switch.grid(row=1, column=3, sticky="w", pady=(2, 0))
+        self.ocr_thread_count_menu.configure(state="disabled" if auto_mode else "normal")
+        self.ocr_backend_menu.configure(
+            state="disabled" if auto_mode or len(backend_values) <= 1 else "normal")
 
         detail = ctk.CTkFrame(content, fg_color=theme.BG2, corner_radius=10,
                               border_width=1, border_color=theme.LINE)
-        detail.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        detail.grid(row=2, column=0, sticky="nsew", pady=(3, 0))
+        detail_body = ctk.CTkFrame(detail, fg_color="transparent")
+        detail_body.pack(fill="both", expand=True, padx=10, pady=3)
+        detail_body.grid_columnconfigure(0, weight=1)
         self.ocr_env_detail = label(
-            detail, "", 9, theme.MUTED, anchor="nw", justify="left", wraplength=390)
-        self.ocr_env_detail.pack(fill="both", expand=True, padx=12, pady=10)
+            detail_body, "", 10, theme.MUTED, anchor="w", justify="left", wraplength=470)
+        self.ocr_env_detail.grid(row=0, column=0, sticky="ew")
+        label(
+            detail_body,
+            "Small：快速轻便，适合日常使用；Medium：识别更准确，对性能要求更高",
+            9, theme.MUTED, anchor="center", justify="center",
+        ).grid(row=1, column=0, pady=(3, 0))
+        self._ocr_test_target = ctk.CTkLabel(
+            detail_body, text="OCR TEST 12345", width=170, height=24,
+            fg_color=theme.BG2, text_color=theme.TEXT, anchor="center",
+            font=(theme.FONT, theme.fs(10), "bold"))
+        self._ocr_test_target.grid(row=2, column=0, pady=(2, 0))
+        self.after(20, self._update_ocr_model_download_button)
         self.after(30, self._refresh_ocr_status)
+        self.after(5000, self._refresh_ocr_status)
 
     def _build_settings_keep_section(self, page):
         keep = ctk.CTkFrame(page, fg_color="transparent")
-        keep.grid(row=1, column=0, sticky="ew", pady=4)
+        keep.grid(row=1, column=0, sticky="ew", pady=(2, 2))
         keep.grid_columnconfigure(0, weight=1, uniform="keep")
         keep.grid_columnconfigure(1, weight=1, uniform="keep")
         self._settings_keep = keep
@@ -171,9 +284,9 @@ class SettingsPageMixin:
                       command=self._toggle_parsec).pack(anchor="w")
         self.parsec_status = label(vp.body, "状态：检测中…", 10, theme.TEXT,
                                    anchor="w", justify="left", wraplength=430)
-        self.parsec_status.pack(fill="x", pady=(8, 4))
+        self.parsec_status.pack(fill="x", pady=(4, 2))
         row = ctk.CTkFrame(vp.body, fg_color="transparent")
-        row.pack(fill="x", pady=(4, 0))
+        row.pack(fill="x", pady=(2, 0))
         self._btn(row, "安装驱动", self._install_driver, width=84,
                   color=theme.CARD2).pack(side="left")
         self._btn(row, "卸载并清理", self._uninstall_driver, width=96).pack(side="left", padx=6)
@@ -182,9 +295,9 @@ class SettingsPageMixin:
         self._btn(row, "立即关闭", self._force_parsec_off, width=84).pack(side="left")
         native_label(
             vp.body,
-            "适用于关闭显示器后，远程画面因系统检测不到真实显示器而中断、无法继续监控的情况。",
-            9, theme.MUTED, anchor="w", justify="left", wraplength=430,
-        ).pack(fill="x", pady=(2, 0))
+            "适用于关闭显示器后远程画面中断、无法继续监控的场景。",
+            9, theme.MUTED, anchor="w", justify="left", wraplength=500,
+        ).pack(fill="x", pady=(4, 0))
 
     def _build_settings_vd_section(self, page):
         keep = self._settings_keep
@@ -197,20 +310,20 @@ class SettingsPageMixin:
                       command=self._toggle_vdisplay).pack(anchor="w")
         self.vd_status = label(vd.body, "状态：未启用", 10, theme.TEXT,
                                anchor="w", justify="left", wraplength=430)
-        self.vd_status.pack(fill="x", pady=(8, 4))
+        self.vd_status.pack(fill="x", pady=(4, 2))
         row = ctk.CTkFrame(vd.body, fg_color="transparent")
-        row.pack(fill="x", pady=(4, 0))
+        row.pack(fill="x", pady=(2, 0))
         self._btn(row, "刷新状态", self._refresh_vd_status, width=84).pack(side="left")
         self._btn(row, "立即关闭", self._force_vd_off, width=84).pack(side="left", padx=6)
         native_label(
             vd.body,
-            "适合显示器保持开启、长时间进行后台监控时，避免因键鼠长时间无操作而触发锁屏、息屏或屏保。",
-            9, theme.MUTED, anchor="w", justify="left", wraplength=430,
-        ).pack(fill="x", pady=(8, 0))
+            "适合显示器常开、长时间无人操作时，防止锁屏、息屏或屏保。",
+            9, theme.MUTED, anchor="w", justify="left", wraplength=500,
+        ).pack(fill="x", pady=(4, 0))
 
     def _build_settings_about_section(self, page):
         about = Card(page, "关于 WizFlow", "项目介绍")
-        about.grid(row=2, column=0, sticky="nsew", pady=(2, 0))
+        about.grid(row=2, column=0, sticky="nsew", pady=(0, 0))
         self._settings_about_card = about
         body = ctk.CTkFrame(about.body, fg_color="transparent")
         body.pack(fill="both", expand=True)
@@ -251,7 +364,7 @@ class SettingsPageMixin:
             8, theme.MUTED, anchor="w", justify="left", wraplength=800,
         ).pack(anchor="w", pady=(4, 0))
 
-        info = ctk.CTkFrame(about, fg_color=theme.BG2, corner_radius=12, width=290, height=200)
+        info = ctk.CTkFrame(about, fg_color=theme.BG2, corner_radius=12, width=290, height=120)
         info.place(relx=1.0, rely=0.5, anchor="e")
         info.grid_columnconfigure(0, weight=1)
         self._settings_about_info = info
@@ -312,24 +425,312 @@ class SettingsPageMixin:
         except Exception as exc:
             self._toast("打开项目主页失败：%s" % exc, "warn")
 
-    def _refresh_ocr_status(self):
+    def _open_ocr_model_dir(self):
         try:
-            from core.ocr import status as ocr_status
-            st = ocr_status()
+            from core.ocr import model_directory
+            path = model_directory()
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))
         except Exception as exc:
-            st = {"available": False, "languages": [], "error": str(exc)}
-        if st.get("available"):
-            langs = "、".join(st.get("languages") or [])
-            self.ocr_env_status.configure(text="● 可用", text_color=theme.OK)
-            self.ocr_env_detail.configure(
-                text="后端：Windows 原生 OCR\n语言：%s\n用于剪贴板 / 输入文字匹配。" % langs,
-                text_color=theme.MUTED)
+            self._toast("打开模型目录失败：%s" % exc, "warn")
+
+    def _change_ocr_model_size(self, label_text):
+        size = "medium" if "medium" in str(label_text).casefold() else "small"
+        self.cfg.set("ocr.model_size", size)
+        self.cfg.save()
+        from core.ocr import configure_model_size, verify_models
+        configure_model_size(size)
+        check = verify_models(size)
+        if check.get("ok"):
+            self._toast("文字识别模型已切换为 %s" % (
+                "Medium 高精度" if size == "medium" else "Small 标准"), "ok")
         else:
-            self.ocr_env_status.configure(text="● 不可用", text_color=theme.WARN)
+            self._toast("点击下载模型，放到模型目录", "warn")
+        self._update_ocr_model_download_button()
+        self.after(30, self._refresh_ocr_status)
+
+    def _update_ocr_model_download_button(self):
+        button = getattr(self, "ocr_download_button", None)
+        if button is None:
+            return
+        medium = "medium" in self.ocr_model_var.get().casefold()
+        button.pack(side="left", padx=(8, 0))
+        if not medium:
+            button.configure(state="disabled", text="", fg_color=theme.CARD,
+                             hover_color=theme.CARD, border_width=0)
+            return
+        from core.ocr import model_directory
+        path = model_directory() / "PP-OCRv6_rec_medium.onnx"
+        button.configure(fg_color=theme.CARD, hover_color=theme.CARD2,
+                         text_color=theme.ACCENT, border_width=0)
+        if path.is_file():
+            button.configure(state="disabled", text="已安装")
+        else:
+            button.configure(state="normal", text="下载地址")
+
+    def _download_ocr_medium_model(self):
+        try:
+            import webbrowser
+            from core.ocr import MEDIUM_MODEL_URL
+            webbrowser.open(MEDIUM_MODEL_URL)
+            self._toast("已打开下载地址，下载后放入模型目录", "ok")
+        except Exception as exc:
+            messagebox.showerror(
+                "打开下载地址失败",
+                "无法打开 Medium 模型下载地址：\n%s" % exc,
+                parent=self)
+
+    def _change_ocr_auto_mode(self, _value=None):
+        auto_mode = bool(self.ocr_auto_var.get())
+        if auto_mode:
+            current_thread = self.ocr_thread_count_var.get()
+            current_backend = self.ocr_backend_var.get()
+            if current_thread in self.ocr_thread_values:
+                self._ocr_saved_thread_label = current_thread
+            if current_backend in self.ocr_backend_values:
+                self._ocr_saved_backend_label = current_backend
+            self.ocr_thread_count_var.set("自动")
+            self.ocr_backend_var.set("自动")
+        else:
+            self.ocr_thread_count_var.set(self._ocr_saved_thread_label)
+            self.ocr_backend_var.set(self._ocr_saved_backend_label)
+        try:
+            self.ocr_thread_count_menu.configure(state="disabled" if auto_mode else "normal")
+            has_backends = len(self.ocr_backend_values) > 1
+            self.ocr_backend_menu.configure(
+                state="disabled" if auto_mode or not has_backends else "normal")
+        except Exception:
+            pass
+        self._save_ocr_runtime_settings()
+
+    def _save_ocr_runtime_settings(self):
+        auto_mode = bool(self.ocr_auto_var.get())
+        thread_mode = "auto" if auto_mode else "manual"
+        acceleration_mode = "auto" if auto_mode else "manual"
+        thread_label = self.ocr_thread_count_var.get()
+        if thread_label in self.ocr_thread_values:
+            self._ocr_saved_thread_label = thread_label
+        backend_label = self.ocr_backend_var.get()
+        if backend_label in self.ocr_backend_values:
+            self._ocr_saved_backend_label = backend_label
+        manual_threads = self.ocr_thread_values.get(
+            self._ocr_saved_thread_label, 0)
+        manual_backend = self.ocr_backend_values.get(
+            self._ocr_saved_backend_label, "cpu")
+        self.cfg.set("ocr.thread_mode", thread_mode)
+        self.cfg.set("ocr.manual_threads", int(manual_threads or 0))
+        self.cfg.set("ocr.acceleration_mode", acceleration_mode)
+        self.cfg.set("ocr.manual_backend", manual_backend)
+        self.cfg.save()
+        from core.ocr import configure_runtime, warm_up_async
+        configure_runtime(thread_mode, manual_threads, acceleration_mode, manual_backend)
+        warm_up_async()
+        self._toast("OCR 资源设置已应用，后台将重新预热", "ok")
+        self.after(30, self._refresh_ocr_status)
+
+    def _refresh_ocr_status(self):
+        if getattr(self, "_ocr_status_running", False):
+            return
+        self._ocr_status_running = True
+        self.ocr_env_status.configure(text="● 检测中…", text_color=theme.MUTED)
+
+        def work():
+            from core.ocr import status as ocr_status
+            return ocr_status()
+
+        def done(st):
+            self._ocr_status_running = False
+            self._update_ocr_model_download_button()
+            if st.get("available"):
+                effective = str(st.get("effective_backend", "cpu"))
+                backend_name = ("DirectML" if effective == "directml" else "CPU")
+                fallback = str(st.get("fallback_reason", "") or "")
+                model_size = "Medium" if st.get("model_size") == "medium" else "Small"
+                info = "%s  实际后端：%s  模型：%s" % (
+                    st.get("backend", "RapidOCR"), backend_name, model_size)
+                status_text = "● 可用"
+                status_color = theme.OK
+                if fallback:
+                    status_text = "● 可用（已回退 CPU）"
+                    status_color = theme.WARN
+                self.ocr_env_status.configure(text=status_text, text_color=status_color)
+                self.ocr_env_detail.configure(text=info, text_color=theme.MUTED)
+            else:
+                model_size = "Medium" if st.get("model_size") == "medium" else "Small"
+                error = str(st.get("error", "") or "")
+                if model_size == "Medium" and "rec_medium" in error:
+                    self.ocr_env_status.configure(text="● 需下载模型", text_color=theme.WARN)
+                    backend_text = "未安装"
+                else:
+                    self.ocr_env_status.configure(text="● 不可用", text_color=theme.WARN)
+                    backend_text = "不可用"
+                self.ocr_env_detail.configure(
+                    text="%s  实际后端：%s  模型：%s" % (
+                        st.get("backend", "RapidOCR"), backend_text, model_size),
+                    text_color=theme.MUTED)
+
+        def error(exc, _trace=""):
+            self._ocr_status_running = False
+            self.ocr_env_status.configure(text="● 检测失败", text_color=theme.WARN)
             self.ocr_env_detail.configure(
-                text="%s\n请安装对应的 Windows OCR 语言包。" %
-                     st.get("error", "缺少 OCR 语言包"),
+                text="文字识别检测失败：%s" % exc, text_color=theme.MUTED)
+
+        def timeout():
+            self._ocr_status_running = False
+            self.ocr_env_status.configure(text="● 检测超时", text_color=theme.WARN)
+            self.ocr_env_detail.configure(
+                text="OCR 环境检测超过 15 秒，请运行“识别检测”查看详细诊断。",
                 text_color=theme.MUTED)
+
+        BackgroundTask(self, work, done, error, timeout, timeout_ms=15000)
+
+    def _run_ocr_self_test(self):
+        if getattr(self, "_ocr_test_running", False):
+            return
+        try:
+            self.update_idletasks()
+            target = self._ocr_test_target
+            region = (int(target.winfo_rootx()), int(target.winfo_rooty()),
+                      max(1, int(target.winfo_width())), max(1, int(target.winfo_height())))
+        except Exception as exc:
+            self._toast("无法获取文字识别卡片区域：%s" % exc, "error")
+            return
+        self._ocr_test_running = True
+        try:
+            self.ocr_test_button.configure(state="disabled", text="检测中…")
+        except Exception:
+            pass
+
+        def work():
+            import importlib
+            import platform
+            import sys
+            from core.ocr import recognize, status as ocr_status
+            from core.screen import grab
+            from core.text_match import normalize_text
+
+            modules = (
+                "rapidocr", "onnxruntime", "cv2", "numpy",
+                "rapidocr.ch_ppocr_det", "rapidocr.ch_ppocr_rec",
+            )
+            module_errors = {}
+            for name in modules:
+                try:
+                    importlib.import_module(name)
+                except Exception as exc:
+                    module_errors[name] = str(exc)
+            env = {
+                "platform": platform.platform(),
+                "version": platform.version(),
+                "machine": platform.machine(),
+                "frozen": bool(getattr(sys, "frozen", False)),
+                "modules": module_errors,
+            }
+            try:
+                st = ocr_status()
+            except Exception as exc:
+                st = {"available": False, "languages": [], "error": "状态检查失败：%s" % exc}
+            result = {"env": env, "status": st, "region": region,
+                      "capture_ok": False, "ocr_ok": False, "passed": False,
+                      "text": "", "language": "", "elapsed_ms": 0.0,
+                      "frame_size": None, "error_stage": "", "error": ""}
+            try:
+                frame = grab(region)
+                if frame is None or frame.size == 0:
+                    raise ValueError("抓取到空画面")
+                result["capture_ok"] = True
+                result["frame_size"] = (int(frame.shape[1]), int(frame.shape[0]))
+            except Exception as exc:
+                result["error_stage"] = "截取软件卡片"
+                result["error"] = str(exc)
+                return result
+            try:
+                res = recognize(frame, "文字识别 OCR TEST 12345")
+                result.update({
+                    "ocr_ok": True, "text": res.text, "language": res.language_tag,
+                    "elapsed_ms": res.elapsed_ms,
+                })
+                compact = normalize_text(res.text, True)
+                result["passed"] = ("文字识别" in compact or "ocr" in compact or "12345" in compact)
+            except Exception as exc:
+                result["error_stage"] = "OCR 识别"
+                result["error"] = str(exc)
+            return result
+
+        def restore():
+            self._ocr_test_running = False
+            try:
+                if self.winfo_exists():
+                    self.ocr_test_button.configure(state="normal", text="识别检测")
+            except Exception:
+                pass
+
+        def done(result):
+            restore()
+            env = result["env"]
+            st = result["status"]
+            langs = "、".join(st.get("languages") or []) or "无"
+            missing = "、".join(env["modules"].keys()) or "无"
+            lines = [
+                "结论：%s" % ("通过" if result["passed"] else "未通过"),
+                "系统：%s" % env["platform"],
+                "版本：%s  %s" % (env["version"], env["machine"]),
+                "运行方式：%s" % ("打包绿色版" if env["frozen"] else "源码运行"),
+                "OCR 状态：%s" % ("可用" if st.get("available") else "不可用"),
+                "OCR 后端：%s" % st.get("backend", "RapidOCR"),
+                "实际推理：%s · %s线程" % (
+                    "DirectML GPU" if st.get("effective_backend") == "directml" else "CPU",
+                    st.get("effective_threads", "?")),
+                "检测模型：%s" % (st.get("models") or {}).get("detector", "未知"),
+                "识别模型：%s" % (st.get("models") or {}).get("recognizer", "未知"),
+                "OCR 语言：%s" % langs,
+                "OCR 缺失组件：%s" % missing,
+                "测试区域：%dx%d" % result["region"][2:4],
+                "截屏：%s" % ("成功" if result["capture_ok"] else "失败"),
+                "OCR 执行：%s" % ("成功" if result["ocr_ok"] else "失败"),
+                "OCR 语言标签：%s" % (result["language"] or "zh-Hans-CN/en"),
+                "识别耗时：%.1f ms" % result["elapsed_ms"],
+                "识别文字：%s" % (result["text"] or "（无）"),
+            ]
+            if result["error"]:
+                lines.append("失败阶段：%s" % result["error_stage"])
+                lines.append("错误信息：%s" % result["error"])
+            suggestions = []
+            if env["modules"]:
+                suggestions.append("RapidOCR/ONNX Runtime 组件不完整，请重新解压完整绿色包，不要只复制 WizFlow.exe。")
+            if not st.get("available"):
+                suggestions.append("OCR 环境不可用：请检查 ocr_models 模型文件以及 RapidOCR、ONNX Runtime 依赖。")
+            if result["capture_ok"] and not result["ocr_ok"]:
+                suggestions.append("截屏成功但 OCR 执行失败，优先检查本地模型文件校验和 ONNX Runtime。")
+            if result["ocr_ok"] and not result["passed"]:
+                suggestions.append("OCR 能运行但未识别出测试文字，请检查屏幕缩放、远程桌面画面或抓屏是否黑屏。")
+            if not suggestions:
+                suggestions.append("环境和识别链路正常，无需处理。")
+            lines.append("")
+            lines.append("诊断建议：")
+            lines.extend("· " + text for text in suggestions)
+            title = "文字识别检测结果"
+            if result["passed"]:
+                messagebox.showinfo(title, "\n".join(lines), parent=self)
+            else:
+                messagebox.showerror(title, "\n".join(lines), parent=self)
+
+        def error(exc, _trace=""):
+            restore()
+            messagebox.showerror(
+                "文字识别检测结果",
+                "检测任务异常：%s\n\n请检查 RapidOCR、ONNX Runtime 和 ocr_models 模型文件是否完整。" % exc,
+                parent=self)
+
+        def timeout():
+            restore()
+            messagebox.showerror(
+                "文字识别检测结果",
+                "检测超时：OCR 初始化或识别超过 20 秒。\n\n"
+                "程序会自动终止超时 OCR 子进程并重试；连续失败后请检查模型文件、显卡驱动或 ONNX Runtime。",
+                parent=self)
+
+        BackgroundTask(self, work, done, error, timeout, timeout_ms=65000)
 
     def _check_hotkey_dup(self):
         names = {"start_pause": "启动/暂停", "stop": "停止", "record": "录制"}

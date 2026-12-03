@@ -30,7 +30,7 @@ from core.monitor_rules import (DEFAULT_EXEC_POLICY, apply_exec_policy,
                                  group_to_event, match_rule, normalize_monitor_group,
                                  resolve_rule_templates, rule_needs_clipboard,
                                  rule_requires_template, valid_region)
-from core.screen import grab, load_image, resolve_image_path, to_ctk_image
+from core.screen import TemplateMatcher, grab, load_image, resolve_image_path, to_ctk_image
 from core.script import list_scripts, new_script_path
 from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
@@ -43,6 +43,7 @@ from .widgets import (AutoScrollFrame, Card, ImagePanel, Tooltip,
                       clear_tree_cell_data, entry, insert_tree_row, label,
                       refresh_tree_cell_text)
 from .window_picker import WindowPicker
+from .async_task import BackgroundTask
 
 
 BTN_MAP = {"左键": "left", "右键": "right", "滚轮": "middle", "侧键X1": "x1", "侧键X2": "x2"}
@@ -574,9 +575,11 @@ class MonitorPageMixin:
         ctk.CTkButton(top, text="高级编辑", width=64, height=28, fg_color=theme.PURPLE,
                       text_color="white", font=(theme.FONT, theme.fs(9)),
                       command=self._open_rules_window).pack(side="left", padx=6)
-        ctk.CTkButton(top, text="测试全部", width=68, height=28, fg_color=theme.CARD2,
-                      hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
-                      command=self._test_all_rules).pack(side="left")
+        self.test_all_button = ctk.CTkButton(
+            top, text="测试全部", width=68, height=28, fg_color=theme.CARD2,
+            hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
+            command=self._test_all_rules)
+        self.test_all_button.pack(side="left")
         ctk.CTkButton(top, text="复制整组", width=68, height=28, fg_color=theme.CARD2,
                       hover_color=theme.LINE, font=(theme.FONT, theme.fs(9)),
                       command=self._insert_multi_group).pack(side="left", padx=6)
@@ -881,9 +884,13 @@ class MonitorPageMixin:
             resident = bool(rule.get("resident", False))
             tag = "disabled" if not enabled else ("resident" if resident else "normal")
             text_rule = not rule_requires_template(rule)
+            rule_label = "%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 5))
+            note = str(rule.get("note", "") or "").strip()
+            if note:
+                rule_label += " · " + note
             insert_tree_row(
                 self.rules_tree, "", "end", iid=rid,
-                values=("%s · P%s" % (rule.get("name", "规则"), rule.get("priority", 5)),
+                values=(rule_label,
                         "已停用" if not enabled else ("未常驻" if not resident else ("文字匹配" if text_rule else "等待检测")),
                         self._rule_action_text(rule, action_summary),
                         "⋯"),
@@ -1257,48 +1264,78 @@ class MonitorPageMixin:
             self._toast("已导入 %d 条规则" % len(rules), "ok")
 
     def _test_all_rules(self):
-        group = normalize_monitor_group(self.multi_group)
+        if getattr(self, "_test_all_running", False):
+            return
+        group = copy.deepcopy(normalize_monitor_group(self.multi_group))
         region = group.get("region") or []
         if not valid_region(region):
             self._toast("监控规则还没有有效选区", "warn")
             return
-        source = None
+        self._test_all_running = True
         try:
-            source = make_source(group)
-            origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
-            frame = source.grab(region)
-            from core.monitor_rules import match_rule
-            results = []
-            clipboard_text = None
-            clipboard_loaded = False
-            for rule in group.get("rules", []):
-                name = str(rule.get("name", "规则"))
-                text_rule = not rule_requires_template(rule)
-                templates = rule.get("templates") or rule.get("template")
-                if not text_rule and not templates:
-                    results.append({"name": name, "status": "跳过", "score": None,
-                                    "threshold": float(rule.get("threshold", 0.85)),
-                                    "detail": "未配置图标"})
-                    continue
-                if rule_needs_clipboard(rule) and not clipboard_loaded:
-                    clipboard_text = read_clipboard_text()
-                    clipboard_loaded = True
-                threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85))
-                res = match_rule(self.matcher, frame, region,
-                                 resolve_rule_templates(rule, (ROOT,)), origin,
-                                 clipboard_text=clipboard_text)
-                if res.error:
-                    results.append({"name": name, "status": "错误", "score": 0.0,
-                                    "threshold": threshold, "detail": res.error})
-                    continue
-                matched = res.score >= threshold
-                detail = ""
-                if text_rule:
-                    detail = "OCR：%s" % (res.ocr_text[:100] if res.ocr_text else "未识别到文字")
-                results.append({"name": name,
-                                "status": "命中" if matched else "未命中",
-                                "score": float(res.score), "threshold": threshold,
-                                "detail": detail})
+            self.test_all_button.configure(state="disabled", text="测试中…")
+        except Exception:
+            pass
+        self._toast("正在后台测试全部规则，OCR 不会阻塞界面…")
+
+        def work():
+            source = None
+            try:
+                source = make_source(group)
+                origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
+                frame = source.grab(region)
+                if frame is None or frame.size == 0:
+                    raise ValueError("抓到空画面")
+                matcher = TemplateMatcher()
+                results = []
+                clipboard_text = None
+                clipboard_loaded = False
+                for rule in group.get("rules", []):
+                    name = str(rule.get("name", "规则"))
+                    text_rule = not rule_requires_template(rule)
+                    templates = rule.get("templates") or rule.get("template")
+                    if not text_rule and not templates:
+                        results.append({"name": name, "status": "跳过", "score": None,
+                                        "threshold": float(rule.get("threshold", 0.85)),
+                                        "detail": "未配置图标"})
+                        continue
+                    if rule_needs_clipboard(rule) and not clipboard_loaded:
+                        clipboard_text = read_clipboard_text()
+                        clipboard_loaded = True
+                    threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85))
+                    res = match_rule(matcher, frame, region,
+                                     resolve_rule_templates(rule, (ROOT,)), origin,
+                                     clipboard_text=clipboard_text)
+                    if res.error:
+                        results.append({"name": name, "status": "错误", "score": 0.0,
+                                        "threshold": threshold, "detail": res.error})
+                        continue
+                    matched = res.score >= threshold
+                    detail = ""
+                    if text_rule:
+                        detail = "OCR：%s" % (res.ocr_text[:100] if res.ocr_text else "未识别到文字")
+                    results.append({"name": name,
+                                    "status": "命中" if matched else "未命中",
+                                    "score": float(res.score), "threshold": threshold,
+                                    "detail": detail})
+                return results
+            finally:
+                if source is not None:
+                    try:
+                        source.close()
+                    except Exception:
+                        pass
+
+        def restore():
+            self._test_all_running = False
+            try:
+                if self.winfo_exists():
+                    self.test_all_button.configure(state="normal", text="测试全部")
+            except Exception:
+                pass
+
+        def done(results):
+            restore()
             if not results:
                 self._toast("没有可测试的规则", "warn")
                 return
@@ -1326,14 +1363,16 @@ class MonitorPageMixin:
                                          item["score"], item["threshold"]))
             messagebox.showinfo("测试全部结果\n\n" + summary,
                                 "\n".join(detail_lines), parent=self)
-        except Exception as exc:
+
+        def error(exc, _trace=""):
+            restore()
             self._toast("测试失败：%s" % exc, "error")
-        finally:
-            if source is not None:
-                try:
-                    source.close()
-                except Exception:
-                    pass
+
+        def timeout():
+            restore()
+            self._toast("测试全部超时，OCR 或图像匹配未在 65 秒内返回", "error")
+
+        BackgroundTask(self, work, done, error, timeout, timeout_ms=65000)
 
     @staticmethod
     def _fmt_duration(seconds) -> str:

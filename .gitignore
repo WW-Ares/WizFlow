@@ -35,3 +35,6 @@ assets/logo_original.png
 Thumbs.db
 Desktop.ini
 .DS_Store
+experiments/
+ocr_models/PP-OCRv6_rec_medium.onnx
+ocr_models/*.part

@@ -12,7 +12,7 @@ from .screen import MatchResult
 def normalize_text(value: str, ignore_case: bool = True) -> str:
     text = unicodedata.normalize("NFKC", str(value or ""))
     text = (text.replace("：", ":").replace("．", ".").replace("。", ".")
-                .replace("，", ",").replace("、", ","))
+                .replace("，", ",").replace("、", ",").replace("囗", "口"))
     text = re.sub(r"\s+", "", text)
     return text.casefold() if ignore_case else text
 

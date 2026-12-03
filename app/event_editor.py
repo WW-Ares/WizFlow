@@ -22,6 +22,7 @@ from .point_picker import PointPicker
 from .region_picker import RegionPicker
 from .icon_crop_dialog import IconCropDialog
 from .action_list import ActionList
+from .async_task import BackgroundTask
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from .widgets import AutoScrollFrame, Tooltip, center_window, label, native_label
@@ -242,9 +243,10 @@ class EventEditorDialog(ctk.CTkToplevel):
         except Exception:
             pass
 
-    def _row(self, parent=None) -> ctk.CTkFrame:
+    def _row(self, parent=None, pack: bool = True) -> ctk.CTkFrame:
         row = ctk.CTkFrame(parent or self.body, fg_color="transparent")
-        row.pack(fill="x", pady=5)
+        if pack:
+            row.pack(fill="x", pady=5)
         return row
 
     def _field_label(self, row, text: str, width=92):
@@ -411,13 +413,13 @@ class EventEditorDialog(ctk.CTkToplevel):
             command=lambda _v: self._refresh_click_mode_fields())
         self.mode_menu.pack(side="left")
 
-        self.interval_row = self._row()
+        self.interval_row = self._row(pack=False)
         self._field_label(self.interval_row, "点击间隔")
         self.vars["interval"] = tk.StringVar(value="70")
         self._entry(self.interval_row, 72, self.vars["interval"]).pack(side="left")
         label(self.interval_row, "ms", 9, theme.MUTED).pack(side="left", padx=4)
 
-        self.hold_row = self._row()
+        self.hold_row = self._row(pack=False)
         self._field_label(self.hold_row, "长按时长")
         self.vars["hold"] = tk.StringVar(value="1000")
         self._entry(self.hold_row, 72, self.vars["hold"]).pack(side="left")
@@ -679,11 +681,12 @@ class EventEditorDialog(ctk.CTkToplevel):
                                    font=(theme.FONT, theme.fs(9)))
         ms_check.pack(side="left", padx=(14, 0))
         Tooltip(ms_check, "默认关闭；固定尺寸更省 CPU。图标可能随窗口缩放或 DPI 变化时再开启")
-        ctk.CTkButton(
+        self.match_test_button = ctk.CTkButton(
             match_row, text="匹配测试", width=90, height=28,
             fg_color=theme.PURPLE, text_color="white",
             font=(theme.FONT, theme.fs(9), "bold"),
-            command=self._test_monitor_match).pack(side="left", padx=(12, 0))
+            command=self._test_monitor_match)
+        self.match_test_button.pack(side="left", padx=(12, 0))
 
         run_row = line(5, "运行设置")
         self.run_mode_var = tk.StringVar(value="完成当前步骤")
@@ -992,10 +995,42 @@ class EventEditorDialog(ctk.CTkToplevel):
         return tpl
 
     def _test_monitor_match(self):
+        if getattr(self, "_match_test_running", False):
+            return
         region = self._monitor_region()
         if not region:
             self._warn("请先框选监控区域")
             return
+
+        def run_test(work, on_success, title):
+            self._match_test_running = True
+            try:
+                self.match_test_button.configure(state="disabled", text="测试中…")
+            except Exception:
+                pass
+
+            def restore():
+                self._match_test_running = False
+                try:
+                    if self.winfo_exists():
+                        self.match_test_button.configure(state="normal", text="匹配测试")
+                except Exception:
+                    pass
+
+            def success(result):
+                restore()
+                on_success(result)
+
+            def error(exc, _trace=""):
+                restore()
+                self._warn("%s失败：%s" % (title, exc))
+
+            def timeout():
+                restore()
+                self._warn("%s超时。OCR 或图像匹配未在 65 秒内返回，已停止等待。" % title)
+
+            BackgroundTask(self, work, success, error, timeout, timeout_ms=65000)
+
         if self.monitor_match_source_var.get() == "文字匹配":
             text_source = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
             target = self.text_target_var.get()
@@ -1009,30 +1044,33 @@ class EventEditorDialog(ctk.CTkToplevel):
                 "ignore_case": bool(self.ignore_case_var.get()),
                 "templates": [], "threshold": 0.85, "multiscale": False,
             }
-            try:
+
+            def work():
                 frame = grab(tuple(region))
                 if frame is None or frame.size == 0:
                     raise ValueError("抓到空画面")
-                res = match_rule(TemplateMatcher(), frame, region, rule)
-            except Exception as exc:
-                self._warn("文字匹配测试失败：%s" % exc)
-                return
-            if res.error:
-                self._warn(res.error)
-                return
-            source_name = "输入文字" if text_source == "input" else "剪贴板匹配"
-            lines = [
-                "结果：%s" % ("命中" if res.score >= 1.0 else "未命中"),
-                "文字来源：%s" % source_name,
-                "比较方式：%s" % self.text_compare_var.get(),
-                "忽略大小写：%s" % ("是" if self.ignore_case_var.get() else "否"),
-                "目标文字：%s" % (target if text_source == "input" else "当前剪贴板"),
-                "OCR 文字：%s" % (res.ocr_text or "（未识别到文字）"),
-                "OCR 语言：%s" % (res.language or "未知"),
-                "耗时：%.1f ms" % res.elapsed_ms,
-            ]
-            messagebox.showinfo("监控图像/文字 · 文字匹配测试", "\n".join(lines), parent=self)
+                return match_rule(TemplateMatcher(), frame, region, rule)
+
+            def done(res):
+                if res.error:
+                    self._warn(res.error)
+                    return
+                source_name = "输入文字" if text_source == "input" else "剪贴板匹配"
+                lines = [
+                    "结果：%s" % ("命中" if res.score >= 1.0 else "未命中"),
+                    "文字来源：%s" % source_name,
+                    "比较方式：%s" % self.text_compare_var.get(),
+                    "忽略大小写：%s" % ("是" if self.ignore_case_var.get() else "否"),
+                    "目标文字：%s" % (target if text_source == "input" else "当前剪贴板"),
+                    "OCR 文字：%s" % (res.ocr_text or "（未识别到文字）"),
+                    "OCR 语言：%s" % (res.language or "未知"),
+                    "耗时：%.1f ms" % res.elapsed_ms,
+                ]
+                messagebox.showinfo("监控图像/文字 · 文字匹配测试", "\n".join(lines), parent=self)
+
+            run_test(work, done, "文字匹配测试")
             return
+
         tpl = self._current_monitor_template()
         if not tpl:
             self._warn("请先选择或圈选匹配图标")
@@ -1046,26 +1084,29 @@ class EventEditorDialog(ctk.CTkToplevel):
         except Exception:
             self._warn("匹配阈值必须是数字")
             return
-        try:
+        multiscale = bool(self.multiscale_var.get())
+
+        def work_image():
             frame = grab(tuple(region))
             if frame is None or frame.size == 0:
                 raise ValueError("抓到空画面")
             started = time.perf_counter()
-            res = TemplateMatcher().find(frame, template, threshold,
-                                         bool(self.multiscale_var.get()))
-            cost_ms = (time.perf_counter() - started) * 1000.0
-        except Exception as exc:
-            self._warn("匹配测试失败：%s" % exc)
-            return
-        matched = res.score >= threshold
-        lines = [
-            "结果：%s" % ("命中" if matched else "未命中"),
-            "匹配度：%.3f" % res.score,
-            "阈值：%.3f" % threshold,
-            "位置：X=%d  Y=%d  宽=%d  高=%d" % (res.x, res.y, res.w, res.h),
-            "耗时：%.1f ms" % cost_ms,
-        ]
-        messagebox.showinfo("监控图像/文字 · 匹配测试", "\n".join(lines), parent=self)
+            res = TemplateMatcher().find(frame, template, threshold, multiscale)
+            return res, (time.perf_counter() - started) * 1000.0
+
+        def done_image(result):
+            res, cost_ms = result
+            matched = res.score >= threshold
+            lines = [
+                "结果：%s" % ("命中" if matched else "未命中"),
+                "匹配度：%.3f" % res.score,
+                "阈值：%.3f" % threshold,
+                "位置：X=%d  Y=%d  宽=%d  高=%d" % (res.x, res.y, res.w, res.h),
+                "耗时：%.1f ms" % cost_ms,
+            ]
+            messagebox.showinfo("监控图像/文字 · 匹配测试", "\n".join(lines), parent=self)
+
+        run_test(work_image, done_image, "匹配测试")
 
     def _capture_monitor_template(self):
         region = self._monitor_region()

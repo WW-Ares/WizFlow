@@ -24,6 +24,7 @@ from core.script import list_scripts
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from . import theme
+from .async_task import BackgroundTask
 from .icon_crop_dialog import IconCropDialog
 from .point_picker import PointPicker
 from .region_picker import RegionPicker
@@ -64,6 +65,63 @@ TARGET_DISP = {"当前脚本": "current", "指定脚本": "script"}
 TARGET_REV = {v: k for k, v in TARGET_DISP.items()}
 BUSY_DISP = {"切换": "switch", "忽略": "ignore"}
 BUSY_REV = {v: k for k, v in BUSY_DISP.items()}
+
+
+
+
+def _ancestor_window_chain(widget):
+    """Return the Tk root and all ancestor toplevels for picker hiding."""
+    root = None
+    windows = []
+    seen = set()
+    current = widget
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ctk.CTk):
+            root = current
+            break
+        if isinstance(current, tk.Toplevel):
+            windows.append(current)
+        current = getattr(current, "master", None)
+    return root, windows
+
+
+def _withdraw_window_chain(root, windows):
+    for win in windows:
+        try:
+            if win.winfo_exists():
+                win.withdraw()
+        except Exception:
+            pass
+    try:
+        if root is not None and root.winfo_exists():
+            root.withdraw()
+    except Exception:
+        pass
+
+
+def _restore_window_chain(root, windows, root_state="normal", focus=None):
+    try:
+        if root is not None and root.winfo_exists():
+            root.deiconify()
+            if root_state == "zoomed":
+                root.state("zoomed")
+            root.lift()
+    except Exception:
+        pass
+    for win in reversed(windows):
+        try:
+            if win.winfo_exists():
+                win.deiconify()
+                win.lift()
+        except Exception:
+            pass
+    try:
+        if focus is not None and focus.winfo_exists():
+            focus.focus_force()
+            focus.grab_set()
+    except Exception:
+        pass
 
 
 FIELD_TIPS = {
@@ -133,15 +191,19 @@ class ActionDialog(ctk.CTkToplevel):
             w.destroy()
         self.vars.clear()
 
-    def _field(self, key, text, default="", width=220, parent=None):
+    def _field_row(self, key, text, default="", width=220, parent=None):
         row = ctk.CTkFrame(parent or self.form, fg_color="transparent")
-        row.pack(fill="x", pady=3)
         label(row, text, 10, theme.MUTED, width=100, anchor="w").pack(side="left")
         var = tk.StringVar(value=str(default))
         e = entry(row, width=width, textvariable=var)
         e.pack(side="left")
         Tooltip(e, FIELD_TIPS.get(key, text))
         self.vars[key] = var
+        return row, var
+
+    def _field(self, key, text, default="", width=220, parent=None):
+        row, var = self._field_row(key, text, default, width, parent)
+        row.pack(fill="x", pady=3)
         return var
 
     def _combo(self, key, text, values, default, command=None):
@@ -162,13 +224,13 @@ class ActionDialog(ctk.CTkToplevel):
         row.pack(fill="x", pady=3)
         label(row, "操作方式", 10, theme.MUTED, width=100, anchor="w").pack(side="left")
         var = tk.StringVar(value=str(default))
-        for mode in CLICK_MODES:
-            rb = ctk.CTkRadioButton(
-                row, text=mode, variable=var, value=mode,
-                font=(theme.FONT, theme.fs(10)),
-                command=lambda selected=mode: self._on_click_mode_change(selected))
-            rb.pack(side="left", padx=(0, 14))
-        Tooltip(row, "单击/双击/三击为连续点击；长按使用按住时长")
+        menu = ctk.CTkOptionMenu(
+            row, variable=var, values=list(CLICK_MODES), width=180, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(10)),
+            command=self._on_click_mode_change)
+        menu.pack(side="left")
+        Tooltip(menu, "单击/双击/三击为连续点击；长按使用按住时长")
         self.vars["click_mode"] = var
         return var
 
@@ -204,9 +266,15 @@ class ActionDialog(ctk.CTkToplevel):
             if is_long_press:
                 click_mode = "长按"
             self._click_mode_selector(click_mode)
-            self._field("interval_ms", "点击间隔(ms)", a.get("interval_ms", 70), 80)
-            self._field("hold_ms", "按住时长(ms)",
-                        a.get("hold_ms", 1000 if is_long_press else 40), 80)
+            self._click_params_box = ctk.CTkFrame(self.form, fg_color="transparent")
+            self._click_params_box.pack(fill="x")
+            self._click_interval_row, _ = self._field_row(
+                "interval_ms", "点击间隔(ms)", a.get("interval_ms", 70), 80,
+                self._click_params_box)
+            self._click_hold_row, _ = self._field_row(
+                "hold_ms", "按住时长(ms)", a.get("hold_ms", 1000 if is_long_press else 40),
+                80, self._click_params_box)
+            self._refresh_click_mode_fields()
             self._position_fields(a)
             self._random_fields(a)
         elif t == "long_press":
@@ -378,19 +446,34 @@ class ActionDialog(ctk.CTkToplevel):
         return {"random_x": abs(int(float(self._v("random_x", 0) or 0))),
                 "random_y": abs(int(float(self._v("random_y", 0) or 0)))}
 
+    def _refresh_click_mode_fields(self):
+        if not hasattr(self, "_click_interval_row") or not hasattr(self, "_click_hold_row"):
+            return
+        mode = self._v("click_mode", "单击")
+        if mode in ("双击", "三击"):
+            if not self._click_interval_row.winfo_manager():
+                self._click_interval_row.pack(fill="x", pady=3)
+        else:
+            self._click_interval_row.pack_forget()
+        if mode == "长按":
+            if not self._click_hold_row.winfo_manager():
+                self._click_hold_row.pack(fill="x", pady=3)
+        else:
+            self._click_hold_row.pack_forget()
+
     def _on_click_mode_change(self, value):
         hold = self.vars.get("hold_ms")
-        if hold is None:
-            return
-        try:
-            current = float(hold.get() or 0)
-        except Exception:
-            current = 0
-        if value == "长按":
-            if current <= 100:
-                hold.set("1000")
-        elif current >= 500:
-            hold.set("40")
+        if hold is not None:
+            try:
+                current = float(hold.get() or 0)
+            except Exception:
+                current = 0
+            if value == "长按":
+                if current <= 100:
+                    hold.set("1000")
+            elif current >= 500:
+                hold.set("40")
+        self._refresh_click_mode_fields()
 
     def _v(self, key, default=""):
         v = self.vars.get(key)
@@ -485,41 +568,18 @@ class ActionDialog(ctk.CTkToplevel):
         return w or self.master
 
     def _pick_with_minimize(self, on_pick):
-        tops = []
-        w = self
-        root = None
-        while w is not None:
-            if isinstance(w, ctk.CTk):
-                root = w
-                break
-            if isinstance(w, tk.Toplevel):
-                tops.append(w)
-            w = getattr(w, "master", None)
-        for t in tops:
-            try:
-                t.withdraw()
-            except Exception:
-                pass
+        root, tops = _ancestor_window_chain(self)
+        root_state = "normal"
         try:
             if root is not None:
-                root.iconify()
+                root.update_idletasks()
+                root_state = str(root.state())
         except Exception:
             pass
+        _withdraw_window_chain(root, tops)
 
         def restore():
-            try:
-                if root is not None:
-                    root.deiconify()
-                    root.lift()
-            except Exception:
-                pass
-            for t in reversed(tops):
-                try:
-                    t.deiconify()
-                    t.lift()
-                    t.focus_force()
-                except Exception:
-                    pass
+            _restore_window_chain(root, tops, root_state, focus=self)
 
         def picked(x, y):
             on_pick(x, y)
@@ -757,6 +817,13 @@ class RuleDialog(CleanToplevel):
             side="left", padx=(10, 0))
         self._refresh_region_fields()
 
+        label(grid, "备注", 9, theme.MUTED).grid(
+            row=5, column=0, sticky="w", pady=(4, 2))
+        self.note_var = tk.StringVar(value=str(self.rule.get("note", "") or ""))
+        self.note_entry = entry(grid, width=640, textvariable=self.note_var)
+        self.note_entry.grid(row=5, column=1, columnspan=5, sticky="ew",
+                             padx=(6, 0), pady=(4, 2))
+
         self.text_panel = ctk.CTkFrame(top, fg_color=theme.CARD2, corner_radius=10)
         text_grid = ctk.CTkFrame(self.text_panel, fg_color="transparent")
         text_grid.pack(fill="x", padx=12, pady=8)
@@ -925,15 +992,12 @@ class RuleDialog(CleanToplevel):
 
     def _select_region(self):
         initial = self._region_to_screen(self.rule_region) or None
-        editor = self.master
-        try:
-            root = editor.winfo_toplevel()
-        except Exception:
-            root = editor
+        root, windows = _ancestor_window_chain(self)
         root_state = "normal"
         try:
-            root.update_idletasks()
-            root_state = str(root.state())
+            if root is not None:
+                root.update_idletasks()
+                root_state = str(root.state())
         except Exception:
             pass
         try:
@@ -942,52 +1006,11 @@ class RuleDialog(CleanToplevel):
             pass
 
         def hide_windows():
-            for win in (self, editor, root):
-                try:
-                    if win is not None and win.winfo_exists():
-                        win.withdraw()
-                except Exception:
-                    pass
+            _withdraw_window_chain(root, windows)
 
         def restore():
-            try:
-                root.deiconify()
-                if root_state == "zoomed":
-                    root.state("zoomed")
-                root.lift()
-            except Exception:
-                pass
-            for win in (editor, self):
-                try:
-                    if win is not None and win.winfo_exists():
-                        win.deiconify()
-                        win.lift()
-                except Exception:
-                    pass
-            try:
-                self.focus_force()
-                self.grab_set()
-            except Exception:
-                pass
-            self.after(80, finish_restore)
-
-        def finish_restore():
-            try:
-                root.deiconify()
-                root.lift()
-            except Exception:
-                pass
-            for win in (editor, self):
-                try:
-                    if win is not None and win.winfo_exists():
-                        win.deiconify()
-                        win.lift()
-                except Exception:
-                    pass
-            try:
-                self.grab_set()
-            except Exception:
-                pass
+            _restore_window_chain(root, windows, root_state, focus=self)
+            self.after(80, lambda: _restore_window_chain(root, windows, root_state, focus=self))
 
         def done(rect, _capture=False):
             ox, oy = self.window_origin
@@ -1287,7 +1310,7 @@ class RuleDialog(CleanToplevel):
                 issues.append("输入文字模式必须填写目标文字")
             st = ocr_status()
             if not st.get("available"):
-                issues.append("Windows OCR 不可用：%s" % st.get("error", "缺少 OCR 语言包"))
+                issues.append("文字识别不可用：%s" % st.get("error", "OCR 环境不完整"))
         else:
             if not self.templates:
                 issues.append("没有选择图标模板")
@@ -1323,6 +1346,7 @@ class RuleDialog(CleanToplevel):
                 return
         r = normalize_rule(self.rule, scope=self.scope)
         r["name"] = self.name_var.get().strip() or "规则"
+        r["note"] = self.note_var.get().strip()[:512]
         r["priority"] = max(1, min(10, int(float(self.priority_var.get() or 5))))
         r["threshold"] = float(self.threshold_var.get())
         r["multiscale"] = bool(self.multiscale_var.get())
@@ -1636,9 +1660,11 @@ class RulesEditorBase(CleanToplevel):
                       fg_color=theme.PURPLE, text_color="white",
                       command=self._preview_order).pack(side="right", padx=6)
         if self.mode == "node":
-            ctk.CTkButton(bottom, text="测试匹配", width=100, height=38,
-                          fg_color=theme.OK, text_color="#04121f",
-                          command=self._test_matches).pack(side="right", padx=6)
+            self.test_match_button = ctk.CTkButton(
+                bottom, text="测试匹配", width=100, height=38,
+                fg_color=theme.OK, text_color="#04121f",
+                command=self._test_matches)
+            self.test_match_button.pack(side="right", padx=6)
             self.apply_node_btn = ctk.CTkButton(
                 bottom, text="应用到步骤", width=150, height=38,
                 fg_color=theme.ACCENT, text_color="#04121f",
@@ -1662,16 +1688,12 @@ class RulesEditorBase(CleanToplevel):
         if self.mode != "node":
             return
         initial = list(self.region)
-        editor = self.master
-        root = getattr(editor, "master_app", None)
-        try:
-            root = root.winfo_toplevel() if root is not None else editor.winfo_toplevel()
-        except Exception:
-            root = editor if editor is not None else self
+        root, windows = _ancestor_window_chain(self)
         root_state = "normal"
         try:
-            root.update_idletasks()
-            root_state = str(root.state())
+            if root is not None:
+                root.update_idletasks()
+                root_state = str(root.state())
         except Exception:
             pass
         try:
@@ -1680,53 +1702,11 @@ class RulesEditorBase(CleanToplevel):
             pass
 
         def hide_windows():
-            for win in (self, editor, root):
-                try:
-                    if win is not None:
-                        win.withdraw()
-                except Exception:
-                    pass
+            _withdraw_window_chain(root, windows)
 
         def restore():
-            try:
-                root.deiconify()
-                if root_state == "zoomed":
-                    root.state("zoomed")
-                root.lift()
-            except Exception:
-                pass
-            for win in (editor, self):
-                try:
-                    if win is not None and win.winfo_exists():
-                        win.deiconify()
-                        win.lift()
-                except Exception:
-                    pass
-            try:
-                self.focus_force()
-                self.grab_set()
-            except Exception:
-                pass
-            self.after(80, finish_restore)
-
-        def finish_restore():
-            try:
-                root.deiconify()
-                root.lift()
-            except Exception:
-                pass
-            for win in (editor, self):
-                try:
-                    if win is not None and win.winfo_exists():
-                        win.deiconify()
-                        win.lift()
-                except Exception:
-                    pass
-            try:
-                self.focus_force()
-                self.grab_set()
-            except Exception:
-                pass
+            _restore_window_chain(root, windows, root_state, focus=self)
+            self.after(80, lambda: _restore_window_chain(root, windows, root_state, focus=self))
 
         def done(rect, capture=False):
             self.region = [int(v) for v in rect]
@@ -1841,7 +1821,11 @@ class RulesEditorBase(CleanToplevel):
             else:
                 ctk.CTkLabel(row, text="无图", width=40, text_color=theme.MUTED,
                              font=(theme.FONT, theme.fs(8))).pack(side="left", padx=2)
-            ctk.CTkButton(row, text="%s  P%d" % (r.get("name", "规则"), r.get("priority", 5)),
+            rule_label = "%s  P%d" % (r.get("name", "规则"), r.get("priority", 5))
+            note = str(r.get("note", "") or "").strip()
+            if note:
+                rule_label += "  · " + note
+            ctk.CTkButton(row, text=rule_label,
                           anchor="w", fg_color="transparent", hover_color=theme.LINE,
                           text_color=theme.TEXT, font=(theme.FONT, theme.fs(10)),
                           command=lambda rid=r["id"]: self._select(rid)).pack(
@@ -2099,8 +2083,10 @@ class RulesEditorBase(CleanToplevel):
         self._refresh_links()
 
     def _test_matches(self):
+        if getattr(self, "_test_matches_running", False):
+            return
         self.group = self._collect()
-        g = self.group
+        g = copy.deepcopy(self.group)
         region = g.get("region") or []
         if not valid_region(region):
             self.status.configure(text="监控区域无效，无法测试匹配", text_color=theme.DANGER)
@@ -2109,98 +2095,155 @@ class RulesEditorBase(CleanToplevel):
         if not rules:
             self.status.configure(text="没有启用的监控规则", text_color=theme.WARN)
             return
-        source = None
+
+        self._test_matches_running = True
         try:
-            source = make_source(g)
-            origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
-            frame = source.grab(region)
-            if frame is None or frame.size == 0:
-                raise ValueError("抓到空画面")
-            matcher = TemplateMatcher()
-            rows = []
-            hit_count = 0
-            clipboard_text = None
-            clipboard_loaded = False
-            for rule in rules:
-                name = str(rule.get("name", "规则"))
-                text_rule = not rule_requires_template(rule)
-                if not text_rule and not (rule.get("templates") or rule.get("template")):
-                    rows.append("跳过  %s  未选择图标" % name)
-                    continue
-                if rule_needs_clipboard(rule) and not clipboard_loaded:
-                    clipboard_text = read_clipboard_text()
-                    clipboard_loaded = True
-                started = time.perf_counter()
-                res = match_rule(matcher, frame, region,
-                                 resolve_rule_templates(rule, (ROOT,)), origin,
-                                 clipboard_text=clipboard_text)
-                cost_ms = (time.perf_counter() - started) * 1000.0
-                if res.error:
-                    rows.append("错误  %s  %s" % (name, res.error))
-                    continue
-                threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85) or 0.85)
-                matched = res.score >= threshold
-                if matched:
-                    hit_count += 1
-                if text_rule:
-                    rows.append("%s  %s  OCR：%s  %.1fms" % (
-                        "命中" if matched else "未命中", name,
-                        (res.ocr_text or "未识别到文字")[:120], res.elapsed_ms))
-                else:
-                    rows.append("%s  %s  匹配度 %.3f / 阈值 %.3f  %.1fms" % (
-                        "命中" if matched else "未命中", name, res.score, threshold, cost_ms))
-        except Exception as exc:
+            self.test_match_button.configure(state="disabled", text="测试中…")
+        except Exception:
+            pass
+        self.status.configure(text="正在后台测试匹配，OCR 不会阻塞界面…", text_color=theme.MUTED)
+
+        def work():
+            source = None
+            try:
+                source = make_source(g)
+                origin = (0, 0) if getattr(source, "mode", "screen") == "screen" else source.origin
+                frame = source.grab(region)
+                if frame is None or frame.size == 0:
+                    raise ValueError("抓到空画面")
+                matcher = TemplateMatcher()
+                rows = []
+                hit_count = 0
+                clipboard_text = None
+                clipboard_loaded = False
+                for rule in rules:
+                    name = str(rule.get("name", "规则"))
+                    text_rule = not rule_requires_template(rule)
+                    if not text_rule and not (rule.get("templates") or rule.get("template")):
+                        rows.append("跳过  %s  未选择图标" % name)
+                        continue
+                    if rule_needs_clipboard(rule) and not clipboard_loaded:
+                        clipboard_text = read_clipboard_text()
+                        clipboard_loaded = True
+                    started = time.perf_counter()
+                    res = match_rule(matcher, frame, region,
+                                     resolve_rule_templates(rule, (ROOT,)), origin,
+                                     clipboard_text=clipboard_text)
+                    cost_ms = (time.perf_counter() - started) * 1000.0
+                    if res.error:
+                        rows.append("错误  %s  %s" % (name, res.error))
+                        continue
+                    threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85) or 0.85)
+                    matched = res.score >= threshold
+                    if matched:
+                        hit_count += 1
+                    if text_rule:
+                        rows.append("%s  %s  OCR：%s  %.1fms" % (
+                            "命中" if matched else "未命中", name,
+                            (res.ocr_text or "未识别到文字")[:120], res.elapsed_ms))
+                    else:
+                        rows.append("%s  %s  匹配度 %.3f / 阈值 %.3f  %.1fms" % (
+                            "命中" if matched else "未命中", name, res.score, threshold, cost_ms))
+                return rows, hit_count, len(rules)
+            finally:
+                if source is not None:
+                    try:
+                        source.close()
+                    except Exception:
+                        pass
+
+        def restore():
+            self._test_matches_running = False
+            try:
+                if self.winfo_exists():
+                    self.test_match_button.configure(state="normal", text="测试匹配")
+            except Exception:
+                pass
+
+        def done(result):
+            restore()
+            rows, hit_count, total = result
+            summary = "命中 %d / %d 条规则" % (hit_count, total)
+            self.status.configure(text="匹配测试：" + summary,
+                                  text_color=theme.OK if hit_count else theme.WARN)
+            messagebox.showinfo("监控步骤 · 匹配测试", summary + "\n\n" + "\n".join(rows),
+                                parent=self)
+
+        def error(exc, _trace=""):
+            restore()
             self.status.configure(text="匹配测试失败：%s" % exc, text_color=theme.DANGER)
-            return
-        finally:
-            if source is not None:
-                try:
-                    source.close()
-                except Exception:
-                    pass
-        summary = "命中 %d / %d 条规则" % (hit_count, len(rules))
-        self.status.configure(text="匹配测试：" + summary,
-                              text_color=theme.OK if hit_count else theme.WARN)
-        messagebox.showinfo("监控步骤 · 匹配测试", summary + "\n\n" + "\n".join(rows),
-                            parent=self)
+
+        def timeout():
+            restore()
+            self.status.configure(
+                text="匹配测试超时，OCR 或图像匹配未在 65 秒内返回",
+                text_color=theme.DANGER)
+
+        BackgroundTask(self, work, done, error, timeout, timeout_ms=65000)
 
     def _preview_order(self):
+        if getattr(self, "_preview_order_running", False):
+            return
         self.group = self._collect()
-        g = self.group
-        region = g["region"]
+        g = copy.deepcopy(self.group)
+        region = g.get("region") or []
         if len(region) != 4 or region[2] <= 0:
             self.status.configure(text="区域无效", text_color=theme.DANGER)
             return
-        try:
-            frame = grab(region)
-        except Exception as exc:
-            self.status.configure(text="抓屏失败：%s" % exc, text_color=theme.DANGER)
-            return
-        matcher = TemplateMatcher()
-        hits = []
-        clipboard_text = None
-        clipboard_loaded = False
-        for i, r in enumerate(g["rules"]):
-            text_rule = not rule_requires_template(r)
-            if not r.get("enabled", True) or (not text_rule and not (r.get("templates") or r.get("template"))):
-                continue
-            if rule_needs_clipboard(r) and not clipboard_loaded:
-                clipboard_text = read_clipboard_text()
-                clipboard_loaded = True
-            res = match_rule(matcher, frame, region, resolve_rule_templates(r, (ROOT,)),
-                             clipboard_text=clipboard_text)
-            threshold = 1.0 if text_rule else float(r["threshold"])
-            if not res.error and res.score >= threshold:
-                hits.append((r, res))
-        hits.sort(key=lambda x: (-x[0]["priority"], -x[1].score))
-        limit = g.get("max_actions_per_tick", 1)
-        if limit and limit > 0:
-            hits = hits[:limit]
-        if not hits:
-            self.status.configure(text="当前帧未命中任何规则（阈值不足）", text_color=theme.WARN)
-            return
-        text = " → ".join("%s(P%d,%.2f)" % (r["name"], r["priority"], s.score) for r, s in hits)
-        self.status.configure(text="本轮顺序：" + text, text_color=theme.OK)
+        self._preview_order_running = True
+        self.status.configure(text="正在后台计算执行顺序…", text_color=theme.MUTED)
+
+        def work():
+            source = make_source(g)
+            try:
+                frame = source.grab(region)
+                if frame is None or frame.size == 0:
+                    raise ValueError("抓到空画面")
+                matcher = TemplateMatcher()
+                hits = []
+                clipboard_text = None
+                clipboard_loaded = False
+                for r in g["rules"]:
+                    text_rule = not rule_requires_template(r)
+                    if not r.get("enabled", True) or (not text_rule and not (r.get("templates") or r.get("template"))):
+                        continue
+                    if rule_needs_clipboard(r) and not clipboard_loaded:
+                        clipboard_text = read_clipboard_text()
+                        clipboard_loaded = True
+                    res = match_rule(matcher, frame, region, resolve_rule_templates(r, (ROOT,)),
+                                     clipboard_text=clipboard_text)
+                    threshold = 1.0 if text_rule else float(r["threshold"])
+                    if not res.error and res.score >= threshold:
+                        hits.append((r, res))
+                hits.sort(key=lambda x: (-x[0]["priority"], -x[1].score))
+                limit = g.get("max_actions_per_tick", 1)
+                if limit and limit > 0:
+                    hits = hits[:limit]
+                return hits
+            finally:
+                source.close()
+
+        def restore():
+            self._preview_order_running = False
+
+        def done(hits):
+            restore()
+            if not hits:
+                self.status.configure(text="当前帧未命中任何规则（阈值不足）", text_color=theme.WARN)
+                return
+            text = " → ".join("%s(P%d,%.2f)" % (r["name"], r["priority"], s.score)
+                              for r, s in hits)
+            self.status.configure(text="本轮顺序：" + text, text_color=theme.OK)
+
+        def error(exc, _trace=""):
+            restore()
+            self.status.configure(text="预览执行顺序失败：%s" % exc, text_color=theme.DANGER)
+
+        def timeout():
+            restore()
+            self.status.configure(text="预览执行顺序超时（20 秒）", text_color=theme.DANGER)
+
+        BackgroundTask(self, work, done, error, timeout, timeout_ms=20000)
 
     def _save(self):
         self.group = self._collect()

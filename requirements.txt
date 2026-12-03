@@ -1,6 +1,6 @@
 customtkinter>=5.2.2
 numpy>=1.24.0
-opencv-python>=4.8.0
+opencv-python-headless>=4.8.0
 mss>=9.0.0
 Pillow>=10.0.0
 pynput>=1.7.6
@@ -8,8 +8,6 @@ pywin32>=306
 json5>=0.9.10
 pystray>=0.19.5
 windows-capture>=2.0.1
-winrt-runtime>=4.2.1
-winrt-Windows.Media.Ocr>=4.0.0
-winrt-Windows.Graphics.Imaging>=4.0.0
-winrt-Windows.Storage.Streams>=4.0.0
-winrt-Windows.Globalization>=4.0.0
+rapidocr==3.10.0
+onnxruntime-directml==1.24.4
+psutil==7.2.2

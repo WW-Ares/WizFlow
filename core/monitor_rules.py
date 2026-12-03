@@ -16,6 +16,7 @@ from .arbiter import ARBITER
 
 DEFAULTS_RULE = {
     "name": "规则",
+    "note": "",
     "enabled": True,
     "templates": [],
     "template_rect": [],

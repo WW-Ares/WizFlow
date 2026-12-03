@@ -66,6 +66,14 @@ class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.cfg = Config()
+        from core.ocr import configure_model_size, configure_runtime
+        configure_model_size(self.cfg.get("ocr.model_size", "small"))
+        configure_runtime(
+            thread_mode=self.cfg.get("ocr.thread_mode", "auto"),
+            manual_threads=self.cfg.get("ocr.manual_threads", 0),
+            acceleration_mode=self.cfg.get("ocr.acceleration_mode", "auto"),
+            manual_backend=self.cfg.get("ocr.manual_backend", "cpu"),
+        )
         self._restore_window_rect()
         self.matcher = TemplateMatcher()
         self.recorder = Recorder(self._record_callback)
@@ -121,10 +129,18 @@ class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, 
         self._refresh_scripts_pending = True
         self.after(80, self._pump)
         self.after(1, self._ensure_initial_data)
+        self.after(1200, self._warm_up_ocr)
         self.after(3000, self._watch_dpi)
 
         if os.environ.get("KMGPRO_UITEST") == "1":
             self.after(2400, self._ui_smoke)
+
+    def _warm_up_ocr(self):
+        try:
+            from core.ocr import warm_up_async
+            warm_up_async()
+        except Exception:
+            pass
 
     def _set_window_icon(self):
         try:

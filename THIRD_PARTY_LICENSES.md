@@ -18,6 +18,10 @@ WizFlow 以 **GPL-2.0** 发布。以下是运行时/构建依赖的许可证信�
 | Parsec VDD (parsec-vdd) | 虚拟显示器驱动（`assets/vdd/driver`） | MIT |
 | nefcon (nefconw.exe) | 驱动/设备节点安装工具 | MIT |
 | windows-capture | WGC 窗口抓屏（Rust 扩展） | MIT |
+| RapidOCR | OCR 推理与后处理 | Apache-2.0 |
+| ONNX Runtime DirectML | ONNX CPU / DirectML 推理 | MIT |
+| DirectML | Windows GPU 推理后端 | Microsoft DirectML 许可条款 |
+| psutil | CPU、内存和进程资源检测 | BSD-3-Clause |
 
 ## pynput / pystray / LGPL-3.0
 
