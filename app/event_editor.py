@@ -15,6 +15,11 @@ from core.keynames import normalize_key_name
 from core.script import list_scripts
 from core.clipboard import read_text as read_clipboard_text
 from core.monitor_rules import group_to_event, match_rule
+from core.text_match import (NUMERIC_COMPARES, SINGLE_NUMERIC_COMPARES,
+                             TEXT_COMPARE_LABELS, TEXT_COMPARE_OPTIONS,
+                             TEXT_COMPARE_VALUES, TEXT_RANGE_BOUNDS_LABELS,
+                             TEXT_RANGE_BOUNDS_OPTIONS, TEXT_RANGE_BOUNDS_VALUES,
+                             normalize_text_compare, parse_number)
 from core.winapi import EXTENDED_VKS
 from . import theme
 from .key_record_dialog import KeyRecordDialog
@@ -563,25 +568,27 @@ class EventEditorDialog(ctk.CTkToplevel):
         grid.grid_columnconfigure(1, weight=1)
 
         def line(row, title, pady=3):
-            native_label(
+            title_label = native_label(
                 grid, title, 10, theme.TEXT, bg=theme.CARD, anchor="nw",
-                font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold")).grid(
-                    row=row, column=0, sticky="nw", padx=(0, 12), pady=(pady, 0))
+                font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold"))
+            title_label.grid(row=row, column=0, sticky="nw", padx=(0, 12), pady=(pady, 0))
             host = tk.Frame(grid, bg=theme.CARD, bd=0, highlightthickness=0)
             host.grid(row=row, column=1, sticky="ew", pady=(pady, 0))
+            host.title_label = title_label
             return host
 
         head = line(0, "监控目标", pady=0)
         txt(head, "节点名称", 10, theme.MUTED).pack(side="left")
         self._entry(head, 250, self.vars["name"], mono=False).pack(side="left", padx=(8, 0))
-        txt(head, "匹配来源", 9, theme.MUTED).pack(side="left", padx=(16, 4))
+        txt(head, "匹配模式", 9, theme.MUTED).pack(side="left", padx=(16, 4))
         self.monitor_match_source_var = tk.StringVar(
-            value="文字匹配" if str(first_rule.get("match_source", "image")) == "text" else "图像模板")
+            value="文字匹配" if str(first_rule.get("match_source", "image")) == "text" else "图像匹配")
         self._native_combo(
-            head, self.monitor_match_source_var, ["图像模板", "文字匹配"], width=11,
+            head, self.monitor_match_source_var, ["图像匹配", "文字匹配"], width=11,
             command=lambda _v: self._refresh_monitor_match_source()).pack(side="left")
 
         region_row = line(1, "监控区域")
+        self.region_title_label = region_row.title_label
         region = ev.get("region") or [0, 0, 0, 0]
         for key, val in zip(("rx", "ry", "rw", "rh"), region):
             txt(region_row, {"rx": "X", "ry": "Y", "rw": "宽", "rh": "高"}[key],
@@ -637,50 +644,80 @@ class EventEditorDialog(ctk.CTkToplevel):
                       text_color="#04121f", font=(theme.FONT, theme.fs(9), "bold"),
                       command=self._capture_monitor_template).pack(side="left")
 
+        self.text_target_label = native_label(
+            grid, "比较条件", 10, theme.TEXT, bg=theme.CARD, anchor="nw",
+            font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold"))
         self.text_match_host = tk.Frame(grid, bg=theme.CARD, bd=0, highlightthickness=0)
-        self.text_match_host.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(3, 0))
         trow = tk.Frame(self.text_match_host, bg=theme.CARD)
         trow.pack(fill="x")
-        txt(trow, "匹配文字", 10, theme.TEXT, width=72).pack(side="left")
-        txt(trow, "文字来源", 9, theme.MUTED).pack(side="left", padx=(8, 0))
+        self.text_compare_label = txt(trow, "比较", 9, theme.MUTED)
+        self.text_compare_label.pack(side="left")
+        compare_key = normalize_text_compare(first_rule.get("text_compare", "contains"))
+        self.text_compare_var = tk.StringVar(value=TEXT_COMPARE_LABELS[compare_key])
+        self.text_compare_menu = self._native_combo(
+            trow, self.text_compare_var,
+            [label for label, _key in TEXT_COMPARE_OPTIONS], width=10,
+            command=lambda _v: self._refresh_text_match_controls())
+        self.text_compare_menu.pack(side="left", padx=(4, 12))
+        self.text_source_label = txt(trow, "比较值来源", 9, theme.MUTED)
+        self.text_source_label.pack(side="left")
         self.text_source_var = tk.StringVar(
-            value="输入文字" if str(first_rule.get("text_source", "clipboard")) == "input" else "剪贴板匹配")
-        self._native_combo(trow, self.text_source_var, ["剪贴板匹配", "输入文字"], width=12,
-                           command=lambda _v: self._refresh_text_match_controls()).pack(
-                               side="left", padx=(4, 12))
-        txt(trow, "比较", 9, theme.MUTED).pack(side="left")
-        self.text_compare_var = tk.StringVar(
-            value="不包含" if str(first_rule.get("text_compare", "contains")) == "not_contains" else "包含")
-        self._native_combo(trow, self.text_compare_var, ["包含", "不包含"], width=7).pack(
-            side="left", padx=(4, 12))
+            value="输入文本" if str(first_rule.get("text_source", "clipboard")) == "input" else "读取剪切板")
+        self.text_source_menu = self._native_combo(
+            trow, self.text_source_var, ["输入文本", "读取剪切板"], width=13,
+            command=lambda _v: self._refresh_text_match_controls())
+        self.text_source_menu.pack(side="left", padx=(4, 12))
         self.ignore_case_var = tk.BooleanVar(value=bool(first_rule.get("ignore_case", True)))
-        ctk.CTkCheckBox(trow, text="忽略大小写", variable=self.ignore_case_var,
-                        font=(theme.FONT, theme.fs(9)), checkbox_width=18,
-                        checkbox_height=18).pack(side="left")
+        self.ignore_case_check = ctk.CTkCheckBox(
+            trow, text="忽略大小写", variable=self.ignore_case_var,
+            font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18)
+        self.ignore_case_check.pack(side="left")
         self.text_target_var = tk.StringVar(value=str(first_rule.get("text_value", "") or ""))
         self.text_target_entry = self._entry(self.text_match_host, 420, self.text_target_var, mono=False)
+        self.text_range_frame = tk.Frame(self.text_match_host, bg=theme.CARD, bd=0,
+                                         highlightthickness=0)
+        self.text_range_min_var = tk.StringVar(value=str(first_rule.get("text_range_min", "") or ""))
+        self.text_range_max_var = tk.StringVar(value=str(first_rule.get("text_range_max", "") or ""))
+        bounds_key = str(first_rule.get("text_range_bounds", "both") or "both")
+        self.text_range_bounds_var = tk.StringVar(
+            value=TEXT_RANGE_BOUNDS_LABELS.get(bounds_key, "包含两端"))
+        txt(self.text_range_frame, "最小", 9, theme.MUTED).pack(side="left")
+        self._entry(self.text_range_frame, 82, self.text_range_min_var).pack(
+            side="left", padx=(4, 10))
+        txt(self.text_range_frame, "最大", 9, theme.MUTED).pack(side="left")
+        self._entry(self.text_range_frame, 82, self.text_range_max_var).pack(
+            side="left", padx=(4, 10))
+        txt(self.text_range_frame, "边界", 9, theme.MUTED).pack(side="left")
+        self._native_combo(
+            self.text_range_frame, self.text_range_bounds_var,
+            [label for label, _key in TEXT_RANGE_BOUNDS_OPTIONS], width=13).pack(
+                side="left", padx=(4, 0))
+        self.text_range_frame.pack_forget()
         self.clipboard_preview_label = txt(
             self.text_match_host, "", 8, theme.MUTED, anchor="w", justify="left")
         self.clipboard_preview_label.pack(fill="x", pady=(3, 0))
         self.text_match_host.grid_remove()
 
         match_row = line(4, "匹配参数")
-        txt(match_row, "阈值", 9, theme.MUTED).pack(side="left", padx=(0, 4))
+        self.match_params_label = match_row.title_label
+        self.threshold_label = txt(match_row, "阈值", 9, theme.MUTED)
+        self.threshold_label.pack(side="left", padx=(0, 4))
         self.vars["threshold"] = tk.StringVar(
             value="%g" % float(ev.get("threshold", 0.85) or 0.85))
         self.threshold_entry = self._entry(match_row, 66, self.vars["threshold"])
         self.threshold_entry.pack(side="left")
-        txt(match_row, "轮询", 9, theme.MUTED).pack(side="left", padx=(14, 4))
+        self.poll_label = txt(match_row, "轮询", 9, theme.MUTED)
+        self.poll_label.pack(side="left", padx=(14, 4))
         self.vars["poll"] = tk.StringVar(value="%g" % float(ev.get("poll", 150) or 150))
         self._entry(match_row, 66, self.vars["poll"]).pack(side="left")
         txt(match_row, "ms", 9, theme.MUTED).pack(side="left", padx=(3, 0))
         ms_value = first_rule.get("multiscale", ev.get("multiscale", False))
         self.multiscale_var = tk.BooleanVar(value=bool(ms_value))
-        ms_check = ctk.CTkCheckBox(match_row, text="允许图标尺寸变化",
-                                   variable=self.multiscale_var,
-                                   font=(theme.FONT, theme.fs(9)))
-        ms_check.pack(side="left", padx=(14, 0))
-        Tooltip(ms_check, "默认关闭；固定尺寸更省 CPU。图标可能随窗口缩放或 DPI 变化时再开启")
+        self.multiscale_check = ctk.CTkCheckBox(
+            match_row, text="允许图标尺寸变化", variable=self.multiscale_var,
+            font=(theme.FONT, theme.fs(9)))
+        self.multiscale_check.pack(side="left", padx=(14, 0))
+        Tooltip(self.multiscale_check, "默认关闭；固定尺寸更省 CPU。图标可能随窗口缩放或 DPI 变化时再开启")
         self.match_test_button = ctk.CTkButton(
             match_row, text="匹配测试", width=90, height=28,
             fg_color=theme.PURPLE, text_color="white",
@@ -723,7 +760,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         action_row.grid_columnconfigure(0, weight=1, uniform="monitor_actions")
         action_row.grid_columnconfigure(1, weight=1, uniform="monitor_actions")
 
-        def action_box(column, title, actions, attr):
+        def action_box(column, title, actions, attr, allow_icon):
             box_frame = ctk.CTkFrame(action_row, fg_color=theme.CARD, corner_radius=12,
                                      border_width=1, border_color=theme.LINE)
             box_frame.grid(row=0, column=column, sticky="nsew",
@@ -731,17 +768,40 @@ class EventEditorDialog(ctk.CTkToplevel):
             native_label(box_frame, title, 10, theme.TEXT, bg=theme.CARD, anchor="w",
                          font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold")).pack(
                 fill="x", padx=10, pady=(7, 0))
-            widget = ActionList(box_frame, actions, height=126, inline=True)
+            widget = ActionList(
+                box_frame, actions, height=126, inline=True,
+                allow_icon_positions=allow_icon,
+                icon_preview_provider=self._action_icon_preview if allow_icon else None)
             widget.pack(fill="both", expand=True, padx=8, pady=(0, 18))
             setattr(self, attr, widget)
 
-        action_box(0, "命中动作", ev.get("on_hit"), "hit_actions")
-        action_box(1, "未命中 / 超时动作", ev.get("on_miss"), "timeout_actions")
+        action_box(0, "命中动作", ev.get("on_hit"), "hit_actions", True)
+        action_box(1, "未命中 / 超时动作", ev.get("on_miss"), "timeout_actions", False)
 
         self._refresh_monitor_policy_fields()
         self._refresh_monitor_match_source()
+        self.after(160, self._fit_monitor_window)
         self.after(150, self._refresh_monitor_thumb)
         self.after(180, self._refresh_tpl_thumb)
+
+    def _fit_monitor_window(self):
+        if not hasattr(self, "scroll"):
+            return
+        try:
+            self.update_idletasks()
+            content_h = max(
+                int(self.scroll.inner.winfo_reqheight()),
+                int(self.scroll.canvas.bbox("all")[3]) if self.scroll.canvas.bbox("all") else 0)
+            current = max(1, int(self.winfo_height()))
+            visible = max(1, int(self.scroll.canvas.winfo_height()))
+            chrome = max(130, current - visible)
+            target = max(720, min(800, content_h + chrome + 20))
+            if abs(current - target) > 4:
+                self.geometry("760x%d" % target)
+                self.update_idletasks()
+            self.after(120, self.scroll._sync)
+        except Exception:
+            pass
 
     def _refresh_monitor_policy_fields(self):
         if not hasattr(self, "run_mode_var"):
@@ -761,38 +821,68 @@ class EventEditorDialog(ctk.CTkToplevel):
         if not hasattr(self, "text_match_host"):
             return
         text_mode = self.monitor_match_source_var.get() == "文字匹配"
+        try:
+            self.region_title_label.configure(text="识别区域" if text_mode else "监控区域")
+        except Exception:
+            pass
         if text_mode:
             self.icon_row.grid_remove()
             self.target_label.grid_remove()
-            self.text_match_host.grid(row=3, column=0, columnspan=2, sticky="ew")
+            self.text_target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
+            self.text_match_host.grid(row=3, column=1, sticky="ew", pady=(3, 0))
             self.action_row.configure(height=146)
-            try:
-                self.threshold_entry.configure(state="disabled")
-                self.multiscale_check.configure(state="disabled")
-            except Exception:
-                pass
+            self.match_params_label.configure(text="识别参数")
+            self.threshold_label.pack_forget()
+            self.threshold_entry.pack_forget()
+            self.multiscale_check.pack_forget()
             self._refresh_text_match_controls()
         else:
             self.text_match_host.grid_remove()
+            self.text_target_label.grid_remove()
             self.icon_row.grid()
             self.action_row.configure(height=166)
             self.target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
             self.target_label.configure(text="目标图标")
-            try:
-                self.threshold_entry.configure(state="normal")
-                self.multiscale_check.configure(state="normal")
-            except Exception:
-                pass
+            self.match_params_label.configure(text="匹配参数")
+            self.threshold_entry.configure(state="normal")
+            self.threshold_label.pack(side="left", padx=(0, 4), before=self.poll_label)
+            self.threshold_entry.pack(side="left", before=self.poll_label)
+            self.multiscale_check.configure(state="normal")
+            self.multiscale_check.pack(side="left", padx=(14, 0), before=self.match_test_button)
 
     def _refresh_text_match_controls(self):
         source = self.text_source_var.get()
+        compare = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+        numeric = compare in NUMERIC_COMPARES
+        between = compare == "between"
+        single_numeric = compare in SINGLE_NUMERIC_COMPARES
         try:
             self.text_target_entry.pack_forget()
             self.clipboard_preview_label.pack_forget()
-            if source == "输入文字":
-                self.text_target_entry.configure(state="normal")
-                self.text_target_entry.pack(fill="x", pady=(3, 0))
+            self.text_range_frame.pack_forget()
+            if numeric:
+                self.ignore_case_check.pack_forget()
             else:
+                self.ignore_case_check.pack(side="left")
+            if between:
+                self.text_source_var.set("输入文本")
+                self.text_source_label.pack_forget()
+                self.text_source_menu.pack_forget()
+                self.text_range_frame.pack(fill="x", pady=(3, 0))
+                return
+            if single_numeric:
+                self.text_source_var.set("输入文本")
+                self.text_source_label.pack_forget()
+                self.text_source_menu.pack_forget()
+                self.text_target_entry.configure(state="normal", placeholder_text="比较数值")
+                self.text_target_entry.pack(fill="x", pady=(3, 0))
+                return
+            if not self.text_source_label.winfo_manager():
+                self.text_source_label.pack(side="left", before=self.ignore_case_check)
+            if not self.text_source_menu.winfo_manager():
+                self.text_source_menu.pack(side="left", padx=(4, 12), before=self.ignore_case_check)
+            self.text_source_menu.configure(state="normal")
+            if source == "读取剪切板":
                 value = read_clipboard_text()
                 if value is None:
                     preview = "当前剪贴板：为空、无文字或被占用"
@@ -803,8 +893,12 @@ class EventEditorDialog(ctk.CTkToplevel):
                     color = theme.MUTED
                 self.clipboard_preview_label.configure(text=preview, fg=color)
                 self.clipboard_preview_label.pack(fill="x", pady=(3, 0))
+            else:
+                self.text_target_entry.configure(state="normal", placeholder_text="")
+                self.text_target_entry.pack(fill="x", pady=(3, 0))
         except Exception:
             pass
+        self.after(80, self._fit_monitor_window)
 
     def _monitor_region(self):
         try:
@@ -984,6 +1078,16 @@ class EventEditorDialog(ctk.CTkToplevel):
             self._clear_preview_image(
                 self.tpl_thumb_label, "_tpl_thumb_img", "图标读取失败")
 
+    def _action_icon_preview(self):
+        if self.monitor_match_source_var.get() == "文字匹配":
+            return getattr(self, "_monitor_preview_frame", None)
+        tpl = self._current_monitor_template()
+        if tpl:
+            img = load_image(Path(resolve_image_path(tpl, (ROOT, self.script_dir))))
+            if img is not None:
+                return img
+        return getattr(self, "_monitor_preview_frame", None)
+
     def _current_monitor_template(self):
         tpl = str(self._tpl_path or "")
         try:
@@ -1032,15 +1136,38 @@ class EventEditorDialog(ctk.CTkToplevel):
             BackgroundTask(self, work, success, error, timeout, timeout_ms=65000)
 
         if self.monitor_match_source_var.get() == "文字匹配":
-            text_source = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+            text_source = "input" if self.text_source_var.get() == "输入文本" else "clipboard"
             target = self.text_target_var.get()
-            if text_source == "input" and not target.strip():
-                self._warn("请输入要匹配的文字")
-                return
+            compare_key = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+            if compare_key == "between":
+                low = parse_number(self.text_range_min_var.get())
+                high = parse_number(self.text_range_max_var.get())
+                bounds = TEXT_RANGE_BOUNDS_VALUES.get(
+                    self.text_range_bounds_var.get(), "both")
+                if low is None or high is None:
+                    self._warn("区间必须填写合法的最小值和最大值")
+                    return
+                if low > high:
+                    self._warn("区间最小值不能大于最大值")
+                    return
+                if low == high and bounds in ("left_closed", "right_closed", "open"):
+                    self._warn("当前边界下区间为空")
+                    return
+            else:
+                if text_source == "input" and not target.strip():
+                    self._warn("请输入要匹配的文字")
+                    return
+                if text_source == "input" and compare_key in SINGLE_NUMERIC_COMPARES and parse_number(target) is None:
+                    self._warn("数字比较必须填写一个合法数值")
+                    return
             rule = {
                 "region": list(region), "match_source": "text",
                 "text_source": text_source, "text_value": target,
-                "text_compare": "not_contains" if self.text_compare_var.get() == "不包含" else "contains",
+                "text_compare": compare_key,
+                "text_range_min": self.text_range_min_var.get(),
+                "text_range_max": self.text_range_max_var.get(),
+                "text_range_bounds": TEXT_RANGE_BOUNDS_VALUES.get(
+                    self.text_range_bounds_var.get(), "both"),
                 "ignore_case": bool(self.ignore_case_var.get()),
                 "templates": [], "threshold": 0.85, "multiscale": False,
             }
@@ -1055,10 +1182,10 @@ class EventEditorDialog(ctk.CTkToplevel):
                 if res.error:
                     self._warn(res.error)
                     return
-                source_name = "输入文字" if text_source == "input" else "剪贴板匹配"
+                source_name = "输入文本" if text_source == "input" else "读取剪切板"
                 lines = [
                     "结果：%s" % ("命中" if res.score >= 1.0 else "未命中"),
-                    "文字来源：%s" % source_name,
+                    "比较值来源：%s" % source_name,
                     "比较方式：%s" % self.text_compare_var.get(),
                     "忽略大小写：%s" % ("是" if self.ignore_case_var.get() else "否"),
                     "目标文字：%s" % (target if text_source == "input" else "当前剪贴板"),
@@ -1334,10 +1461,30 @@ class EventEditorDialog(ctk.CTkToplevel):
         if kind == KIND_MONITOR:
             name = self.vars["name"].get().strip() or "监控1"
             text_mode = self.monitor_match_source_var.get() == "文字匹配"
-            text_source = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+            text_source = "input" if self.text_source_var.get() == "输入文本" else "clipboard"
             text_value = self.text_target_var.get()
-            if text_mode and text_source == "input" and not text_value.strip():
-                self._warn("输入文字模式必须填写目标文字")
+            compare_key = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+            if text_mode and compare_key == "between":
+                low = parse_number(self.text_range_min_var.get())
+                high = parse_number(self.text_range_max_var.get())
+                bounds = TEXT_RANGE_BOUNDS_VALUES.get(
+                    self.text_range_bounds_var.get(), "both")
+                if low is None or high is None:
+                    self._warn("区间必须填写合法的最小值和最大值")
+                    return None
+                if low > high:
+                    self._warn("区间最小值不能大于最大值")
+                    return None
+                if low == high and bounds in ("left_closed", "right_closed", "open"):
+                    self._warn("当前边界下区间为空")
+                    return None
+            elif text_mode and text_source == "input" and not text_value.strip():
+                self._warn("输入文本模式必须填写目标文字")
+                return None
+            elif (text_mode and text_source == "input"
+                  and compare_key in SINGLE_NUMERIC_COMPARES
+                  and parse_number(text_value) is None):
+                self._warn("数字比较必须填写一个合法数值")
                 return None
             tpl = self._current_monitor_template()
             if not text_mode and not tpl:
@@ -1382,7 +1529,11 @@ class EventEditorDialog(ctk.CTkToplevel):
                     "match_source": "text" if text_mode else "image",
                     "text_source": text_source,
                     "text_value": text_value,
-                    "text_compare": "not_contains" if self.text_compare_var.get() == "不包含" else "contains",
+                    "text_compare": compare_key,
+                    "text_range_min": self.text_range_min_var.get(),
+                    "text_range_max": self.text_range_max_var.get(),
+                    "text_range_bounds": TEXT_RANGE_BOUNDS_VALUES.get(
+                        self.text_range_bounds_var.get(), "both"),
                     "ignore_case": bool(self.ignore_case_var.get()),
                     "threshold": round(thr, 3),
                     "multiscale": bool(self.multiscale_var.get()), "priority": 50,

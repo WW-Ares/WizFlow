@@ -9,6 +9,7 @@ from .log import log
 from .capture import make_source
 from .clipboard import read_text as read_clipboard_text
 from .screen import MatchResult, TemplateMatcher, grab, resolve_image_path
+from .text_match import normalize_text_compare, normalize_text_range_bounds
 from .rule_eval import (INPUT_ACTION_TYPES, GroupRuntime, PresenceTracker,
                         RuleState, RuleView, actions_have_input, can_fire, commit,
                         evaluate)
@@ -26,6 +27,9 @@ DEFAULTS_RULE = {
     "text_source": "clipboard",
     "text_value": "",
     "text_compare": "contains",
+    "text_range_min": "",
+    "text_range_max": "",
+    "text_range_bounds": "both",
     "ignore_case": True,
     "threshold": 0.85,
     "multiscale": False,
@@ -106,8 +110,11 @@ def rule_requires_template(rule: dict) -> bool:
 
 
 def rule_needs_clipboard(rule: dict) -> bool:
-    return (rule_match_source(rule) == "text" and
-            str(rule.get("text_source", "clipboard") or "clipboard").lower() != "input")
+    if rule_match_source(rule) != "text":
+        return False
+    if normalize_text_compare(rule.get("text_compare", "contains")) == "between":
+        return False
+    return str(rule.get("text_source", "clipboard") or "clipboard").lower() != "input"
 
 
 def union_regions(regions) -> list[int]:
@@ -186,7 +193,10 @@ def normalize_rule(d: dict, idx: int = 0, scope: str = "background",
     out["match_source"] = rule_match_source(d)
     out["text_source"] = "input" if str(d.get("text_source", "clipboard")).lower() == "input" else "clipboard"
     out["text_value"] = str(d.get("text_value", "") or "")[:4096]
-    out["text_compare"] = "not_contains" if str(d.get("text_compare", "contains")).lower() == "not_contains" else "contains"
+    out["text_compare"] = normalize_text_compare(d.get("text_compare", "contains"))
+    out["text_range_min"] = str(d.get("text_range_min", "") or "")[:128]
+    out["text_range_max"] = str(d.get("text_range_max", "") or "")[:128]
+    out["text_range_bounds"] = normalize_text_range_bounds(d.get("text_range_bounds", "both"))
     out["ignore_case"] = bool(d.get("ignore_case", True))
     out["threshold"] = max(0.1, min(0.999, _f(d.get("threshold", 0.85), 0.85)))
     out["multiscale"] = bool(d.get("multiscale", False))

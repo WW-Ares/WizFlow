@@ -8,10 +8,10 @@ from pathlib import Path
 from tkinter import messagebox
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageTk
 
 from config import ICONS_DIR, ROOT
-from core.actions import action_summary
+from core.actions import action_summary, validate_action_position
 from core.capture import client_rect_screen, find_window, make_source
 from core.clipboard import read_text as read_clipboard_text
 from core.ocr import status as ocr_status
@@ -21,6 +21,11 @@ from core.monitor_rules import (exec_policy_from_group, match_rule,
                                 resolve_rule_templates, rule_needs_clipboard,
                                 rule_requires_template, valid_region)
 from core.script import list_scripts
+from core.text_match import (NUMERIC_COMPARES, SINGLE_NUMERIC_COMPARES,
+                             TEXT_COMPARE_LABELS, TEXT_COMPARE_OPTIONS,
+                             TEXT_COMPARE_VALUES, TEXT_RANGE_BOUNDS_LABELS,
+                             TEXT_RANGE_BOUNDS_OPTIONS, TEXT_RANGE_BOUNDS_VALUES,
+                             normalize_text_compare, parse_number)
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
 from . import theme
@@ -52,9 +57,14 @@ LINK_DISP = {"互斥（只执行最高优先级）": "exclusive", "全部同帧�
 LINK_REV = {v: k for k, v in LINK_DISP.items()}
 BTN_DISP = {"左键": "left", "右键": "right", "中键": "middle", "侧键 X1": "x1", "侧键 X2": "x2"}
 BTN_REV = {v: k for k, v in BTN_DISP.items()}
-POS_DISP = {"图标中心": "center", "图标框内随机": "rect_random", "图标左上角": "top_left",
-            "偏移跟随": "follow", "固定坐标": "absolute"}
+POS_DISP = {"图标中心": "center", "图标框内随机": "rect_random",
+            "图标内自定义": "icon_custom", "固定坐标": "absolute"}
 POS_REV = {v: k for k, v in POS_DISP.items()}
+HIT_POSITION_LABELS = tuple(POS_DISP.keys())
+MISS_POSITION_LABELS = ("固定坐标",)
+TEXT_MODE_DISP = {"固定文本": "static", "随机数值": "random_number"}
+TEXT_MODE_REV = {v: k for k, v in TEXT_MODE_DISP.items()}
+TEXT_COMPARE_LABEL_LIST = [label for label, _key in TEXT_COMPARE_OPTIONS]
 TO_DISP = {"相对偏移": "offset", "绝对坐标": "absolute"}
 TO_REV = {v: k for k, v in TO_DISP.items()}
 STOP_DISP = {"停止本监控": "monitor", "停止整个脚本": "script"}
@@ -136,11 +146,90 @@ FIELD_TIPS = {
 }
 
 
+class IconPointPicker(CleanToplevel):
+    """在当前图标预览上选择归一化点击位置。"""
+
+    def __init__(self, master, image, initial=None, on_pick=None):
+        super().__init__(master)
+        self.on_pick = on_pick
+        self._value = None
+        self._marker = None
+        self.title("图标内取点")
+        self.configure(fg_color=theme.BG)
+        self.transient(master)
+        apply_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        image = image.convert("RGB") if hasattr(image, "convert") else image
+        iw, ih = image.size
+        scale = min(640 / max(1, iw), 420 / max(1, ih), 1.0)
+        self._display_size = (max(1, int(iw * scale)), max(1, int(ih * scale)))
+        shown = image.resize(self._display_size, Image.LANCZOS) if scale < 1.0 else image
+        self._photo = ImageTk.PhotoImage(shown)
+
+        label(self, "在图标范围内点击目标位置，保存的是相对图标的位置。",
+              10, theme.MUTED, anchor="w").pack(fill="x", padx=14, pady=(12, 6))
+        self.canvas = tk.Canvas(
+            self, width=self._display_size[0], height=self._display_size[1],
+            bg=theme.BG2, bd=0, highlightthickness=1, highlightbackground=theme.LINE,
+            cursor="crosshair")
+        self.canvas.pack(padx=14, pady=4)
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+        self.canvas.bind("<Button-1>", self._on_click)
+
+        self.value_label = label(self, "尚未取点", 9, theme.MUTED, anchor="w")
+        self.value_label.pack(fill="x", padx=14, pady=(6, 2))
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=14, pady=(4, 12))
+        self.ok_button = ctk.CTkButton(
+            bar, text="确认位置", height=32, fg_color=theme.ACCENT,
+            text_color="#04121f", command=self._confirm)
+        self.ok_button.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(bar, text="取消", width=76, height=32, fg_color=theme.CARD2,
+                      hover_color=theme.LINE, command=self.destroy).pack(side="left", padx=(8, 0))
+        if initial is not None:
+            try:
+                rx, ry = float(initial[0]), float(initial[1])
+                self._set_point(rx * (self._display_size[0] - 1),
+                                ry * (self._display_size[1] - 1))
+            except Exception:
+                pass
+        self.after(60, lambda: center_window(self))
+
+    def _set_point(self, x, y):
+        w, h = self._display_size
+        x = max(0, min(w - 1, int(round(x))))
+        y = max(0, min(h - 1, int(round(y))))
+        self._value = (x / max(1, w - 1), y / max(1, h - 1))
+        self.canvas.delete("marker")
+        self.canvas.create_oval(
+            x - 5, y - 5, x + 5, y + 5, outline="#ffcc00", width=2, tags="marker")
+        self.canvas.create_line(x - 9, y, x + 9, y, fill="#ffcc00", width=1, tags="marker")
+        self.canvas.create_line(x, y - 9, x, y + 9, fill="#ffcc00", width=1, tags="marker")
+        self.value_label.configure(
+            text="X %.1f%%    Y %.1f%%" % (self._value[0] * 100, self._value[1] * 100),
+            text_color=theme.TEXT)
+
+    def _on_click(self, event):
+        self._set_point(event.x, event.y)
+
+    def _confirm(self):
+        if self._value is None:
+            return
+        if self.on_pick:
+            self.on_pick(self._value)
+        self.destroy()
+
+
 class ActionDialog(ctk.CTkToplevel):
-    def __init__(self, master, action=None, on_save=None, inline: bool = False):
+    def __init__(self, master, action=None, on_save=None, inline: bool = False,
+                 allow_icon_positions: bool = True, icon_preview_provider=None):
         super().__init__(master)
         self.on_save = on_save
         self.inline = inline
+        self.allow_icon_positions = bool(allow_icon_positions)
+        self.icon_preview_provider = icon_preview_provider
+        self._text_cache = {}
         self.action = copy.deepcopy(action or {"type": "click"})
         self.title("编辑动作")
         self.geometry("620x660")
@@ -266,8 +355,7 @@ class ActionDialog(ctk.CTkToplevel):
             if is_long_press:
                 click_mode = "长按"
             self._click_mode_selector(click_mode)
-            self._click_params_box = ctk.CTkFrame(self.form, fg_color="transparent")
-            self._click_params_box.pack(fill="x")
+            self._click_params_box = ctk.CTkFrame(self.form, fg_color="transparent", height=1)
             self._click_interval_row, _ = self._field_row(
                 "interval_ms", "点击间隔(ms)", a.get("interval_ms", 70), 80,
                 self._click_params_box)
@@ -344,7 +432,7 @@ class ActionDialog(ctk.CTkToplevel):
         elif t == "wait":
             self._field("ms", "等待毫秒", a.get("ms", 200), 100)
         elif t == "text":
-            self._field("text", "文本", a.get("text", ""), 260)
+            self._text_fields(a)
         elif t == "move":
             self._position_fields(a)
             self._random_fields(a)
@@ -370,11 +458,13 @@ class ActionDialog(ctk.CTkToplevel):
 
     def _position_fields(self, a):
         self._pos_action = a
-        self._combo("position", "位置", list(POS_DISP.keys()),
-                    POS_REV.get(a.get("position", "center"), "图标中心"),
+        labels = list(HIT_POSITION_LABELS if self.allow_icon_positions else MISS_POSITION_LABELS)
+        default = POS_REV.get(str(a.get("position", "center")), "图标中心")
+        if default not in labels:
+            default = "固定坐标"
+        self._combo("position", "位置", labels, default,
                     command=lambda _v: self._refresh_position_fields())
         self.pos_box = ctk.CTkFrame(self.form, fg_color="transparent", height=1)
-        self.pos_box.pack(fill="x")
         self._refresh_position_fields()
 
     def _refresh_position_fields(self):
@@ -382,10 +472,16 @@ class ActionDialog(ctk.CTkToplevel):
         try:
             for w in list(self.pos_box.winfo_children()):
                 w.destroy()
+            self.pos_box.pack_forget()
         except Exception:
             return
-        pos = POS_DISP.get(self._v("position", "图标中心"), "center")
+        pos = POS_DISP.get(self._v("position", "固定坐标" if not self.allow_icon_positions else "图标中心"),
+                           "absolute" if not self.allow_icon_positions else "center")
+        if not self.allow_icon_positions and pos != "absolute":
+            pos = "absolute"
+            self.vars["position"].set("固定坐标")
         if pos == "absolute":
+            self.pos_box.pack(fill="x")
             p = a.get("point") or [0, 0]
             self._field("point_x", "固定坐标 X", self._v("point_x", p[0]), 80, self.pos_box)
             self._field("point_y", "固定坐标 Y", self._v("point_y", p[1]), 80, self.pos_box)
@@ -395,10 +491,99 @@ class ActionDialog(ctk.CTkToplevel):
             ctk.CTkButton(prow, text="屏幕取点", width=96, height=28, fg_color=theme.ACCENT,
                           text_color="#04121f", font=(theme.FONT, theme.fs(10)),
                           command=self._pick_point).pack(side="left")
-        elif pos == "follow":
-            off = a.get("offset") or [0, 0]
-            self._field("offset_x", "偏移 X", self._v("offset_x", off[0]), 80, self.pos_box)
-            self._field("offset_y", "偏移 Y", self._v("offset_y", off[1]), 80, self.pos_box)
+        elif pos == "icon_custom":
+            self.pos_box.pack(fill="x")
+            point = a.get("icon_point") or [0.5, 0.5]
+            self.vars.setdefault("icon_rx", tk.StringVar(value=str(point[0])))
+            self.vars.setdefault("icon_ry", tk.StringVar(value=str(point[1])))
+            row = ctk.CTkFrame(self.pos_box, fg_color="transparent")
+            row.pack(fill="x", pady=3)
+            label(row, "图标内位置", 10, theme.MUTED, width=100, anchor="w").pack(side="left")
+            self.icon_point_label = label(row, self._icon_point_text(), 9, theme.TEXT)
+            self.icon_point_label.pack(side="left", padx=(0, 10))
+            ctk.CTkButton(row, text="图标内取点", width=112, height=28,
+                          fg_color=theme.ACCENT, text_color="#04121f",
+                          font=(theme.FONT, theme.fs(10)),
+                          command=self._pick_icon_point).pack(side="left")
+
+    def _icon_point_text(self):
+        try:
+            rx = float(self._v("icon_rx", 0.5))
+            ry = float(self._v("icon_ry", 0.5))
+            return "X %.1f%%   Y %.1f%%" % (rx * 100, ry * 100)
+        except Exception:
+            return "未设置"
+
+    def _pick_icon_point(self):
+        provider = self.icon_preview_provider
+        image = provider() if callable(provider) else provider
+        if image is None:
+            messagebox.showwarning("图标内取点", "当前规则没有可用的图标或区域预览", parent=self)
+            return
+        if not hasattr(image, "convert"):
+            image = to_ctk_image(image)
+        initial = (float(self._v("icon_rx", 0.5)), float(self._v("icon_ry", 0.5)))
+        IconPointPicker(self, image, initial=initial, on_pick=self._on_icon_point)
+
+    def _on_icon_point(self, point):
+        self.vars["icon_rx"] = tk.StringVar(value="%.6f" % float(point[0]))
+        self.vars["icon_ry"] = tk.StringVar(value="%.6f" % float(point[1]))
+        try:
+            self.icon_point_label.configure(text=self._icon_point_text())
+        except Exception:
+            pass
+
+    def _text_fields(self, a):
+        self._text_action = a
+        mode = str(a.get("text_mode", "static") or "static").lower()
+        default = TEXT_MODE_REV.get(mode, "固定文本")
+        self._text_cache = {
+            "text": str(a.get("text", "") or ""),
+            "random_min": str(a.get("random_min", 0)),
+            "random_max": str(a.get("random_max", 0)),
+            "decimal_places": str(a.get("decimal_places", 0)),
+        }
+        self._combo("text_mode", "文本模式", list(TEXT_MODE_DISP.keys()), default,
+                    command=lambda _v: self._refresh_text_fields())
+        self.text_box = ctk.CTkFrame(self.form, fg_color="transparent", height=1)
+        self._refresh_text_fields()
+
+    def _refresh_text_fields(self):
+        if not hasattr(self, "text_box"):
+            return
+        cache = getattr(self, "_text_cache", {})
+        for key in ("text", "random_min", "random_max", "decimal_places"):
+            if key in self.vars:
+                try:
+                    cache[key] = self.vars[key].get()
+                except Exception:
+                    pass
+        self._text_cache = cache
+        for w in list(self.text_box.winfo_children()):
+            w.destroy()
+        self.text_box.pack_forget()
+        mode = TEXT_MODE_DISP.get(self._v("text_mode", "固定文本"), "static")
+        self.text_box.pack(fill="x")
+        if mode == "random_number":
+            self._field("random_min", "随机最小值", cache.get("random_min", "0"), 100, self.text_box)
+            self._field("random_max", "随机最大值", cache.get("random_max", "0"), 100, self.text_box)
+            self._field("decimal_places", "小数位数（0-2）", cache.get("decimal_places", "0"), 70, self.text_box)
+        else:
+            self._field("text", "文本", cache.get("text", ""), 260, self.text_box)
+
+    def _text_dict(self):
+        mode = TEXT_MODE_DISP.get(self._v("text_mode", "固定文本"), "static")
+        if mode == "random_number":
+            lo = int(float(self._v("random_min", 0) or 0))
+            hi = int(float(self._v("random_max", 0) or 0))
+            places = int(float(self._v("decimal_places", 0) or 0))
+            if lo > hi:
+                raise ValueError("随机最小值不能大于最大值")
+            if places not in (0, 1, 2):
+                raise ValueError("小数位数只能是 0、1、2")
+            return {"text_mode": "random_number", "random_min": lo,
+                    "random_max": hi, "decimal_places": places}
+        return {"text_mode": "static", "text": self._v("text", "")}
 
     def _random_fields(self, a):
         self._rand_action = a
@@ -460,6 +645,11 @@ class ActionDialog(ctk.CTkToplevel):
                 self._click_hold_row.pack(fill="x", pady=3)
         else:
             self._click_hold_row.pack_forget()
+        if mode in ("双击", "三击", "长按"):
+            if not self._click_params_box.winfo_manager():
+                self._click_params_box.pack(fill="x")
+        else:
+            self._click_params_box.pack_forget()
 
     def _on_click_mode_change(self, value):
         hold = self.vars.get("hold_ms")
@@ -486,6 +676,14 @@ class ActionDialog(ctk.CTkToplevel):
 
     def _save(self):
         t = self._key_for_name(self.type_var.get())
+        try:
+            if t == "text":
+                self._text_dict()
+            if t in ("click", "long_press", "move"):
+                validate_action_position(self._pos_dict(), self.allow_icon_positions)
+        except (TypeError, ValueError) as exc:
+            messagebox.showwarning("动作参数", str(exc), parent=self)
+            return
         out = {"type": t, "delay_ms": int(float(self._v("delay_ms", 0) or 0))}
         if t in ("click", "long_press", "drag"):
             out["button"] = BTN_DISP.get(self._v("button", "左键"), "left")
@@ -528,7 +726,7 @@ class ActionDialog(ctk.CTkToplevel):
         elif t == "wait":
             out["ms"] = int(float(self._v("ms", 200) or 200))
         elif t == "text":
-            out["text"] = self._v("text", "")
+            out.update(self._text_dict())
         elif t == "move":
             out.update(self._pos_dict())
             out.update(self._random_dict())
@@ -546,19 +744,34 @@ class ActionDialog(ctk.CTkToplevel):
             out["text"] = self._v("text", "")
         elif t == "stop":
             out["scope"] = STOP_DISP.get(self._v("scope", "停止本监控"), "monitor")
+        if str(out.get("type", "")).lower() in ("click", "long_press", "move"):
+            err = validate_action_position(out, self.allow_icon_positions)
+            if err:
+                messagebox.showwarning("动作参数", err, parent=self)
+                return
         if self.on_save:
             self.on_save(out)
         self.destroy()
 
     def _pos_dict(self):
-        pos = POS_DISP.get(self._v("position", "图标中心"), "center")
+        default_label = "固定坐标" if not self.allow_icon_positions else "图标中心"
+        pos = POS_DISP.get(self._v("position", default_label),
+                           "absolute" if not self.allow_icon_positions else "center")
+        if not self.allow_icon_positions and pos in ("center", "rect_random", "icon_custom"):
+            pos = "absolute"
         out = {"position": pos}
         if pos == "absolute":
             out["point"] = [int(float(self._v("point_x", 0) or 0)),
                             int(float(self._v("point_y", 0) or 0))]
-        elif pos == "follow":
-            out["offset"] = [int(float(self._v("offset_x", 0) or 0)),
-                             int(float(self._v("offset_y", 0) or 0))]
+        elif pos == "icon_custom":
+            try:
+                rx = float(self._v("icon_rx", 0.5))
+                ry = float(self._v("icon_ry", 0.5))
+            except Exception as exc:
+                raise ValueError("图标内自定义坐标无效") from exc
+            if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
+                raise ValueError("图标内自定义坐标必须在 0%-100% 之间")
+            out["icon_point"] = [round(rx, 6), round(ry, 6)]
         return out
 
     def _app_root(self):
@@ -674,7 +887,7 @@ class RuleDialog(CleanToplevel):
         self._drag_motion_id = None
         self._drag_release_id = None
         self.title("编辑监控规则")
-        self.geometry("1000x900")
+        self.geometry("1000x920")
         self.resizable(False, False)
         self.configure(fg_color=theme.BG)
         self.transient(master)
@@ -715,8 +928,10 @@ class RuleDialog(CleanToplevel):
         self.group_menu.grid(row=0, column=5, sticky="w", padx=(6, 0))
         Tooltip(self.group_menu, "加入关联组后按组策略（互斥/全部/顺序）触发")
 
-        label(grid, "阈值", 9, theme.MUTED).grid(row=1, column=0, sticky="w", pady=3)
+        self.threshold_label = label(grid, "阈值", 9, theme.MUTED)
+        self.threshold_label.grid(row=1, column=0, sticky="w", pady=3)
         th = ctk.CTkFrame(grid, fg_color="transparent")
+        self.threshold_box = th
         th.grid(row=1, column=1, sticky="w", padx=(6, 28), pady=3)
         self.threshold_var = tk.DoubleVar(value=float(self.rule.get("threshold", 0.85)))
         self.threshold_slider = ctk.CTkSlider(th, from_=0.5, to=0.99, number_of_steps=49,
@@ -765,38 +980,43 @@ class RuleDialog(CleanToplevel):
         self.enabled_var = tk.BooleanVar(value=bool(self.rule.get("enabled", True)))
         self.resident_var = tk.BooleanVar(value=bool(self.rule.get("resident", False)))
 
-        label(grid, "匹配来源", 9, theme.MUTED).grid(
+        label(grid, "匹配模式", 9, theme.MUTED).grid(
             row=3, column=0, sticky="w", pady=(6, 3))
         self.match_source_var = tk.StringVar(
-            value="文字匹配" if str(self.rule.get("match_source", "image")) == "text" else "图像模板")
+            value="文字匹配" if str(self.rule.get("match_source", "image")) == "text" else "图像匹配")
         self.match_source_menu = ctk.CTkOptionMenu(
-            grid, variable=self.match_source_var, values=["图像模板", "文字匹配"],
+            grid, variable=self.match_source_var, values=["图像匹配", "文字匹配"],
             width=110, height=28, fg_color=theme.CARD2, button_color=theme.LINE,
             font=(theme.FONT, theme.fs(9)),
             command=lambda _v: self._refresh_match_source())
         self.match_source_menu.grid(row=3, column=1, sticky="w", padx=(6, 18), pady=(6, 3))
 
-        match_opts = ctk.CTkFrame(grid, fg_color="transparent")
+        self.match_opts = ctk.CTkFrame(grid, fg_color="transparent")
+        match_opts = self.match_opts
         match_opts.grid(row=3, column=2, columnspan=4, sticky="w",
                         padx=(18, 0), pady=(6, 3))
-        label(match_opts, "缩放匹配", 9, theme.MUTED).pack(side="left")
+        self.multiscale_label = label(match_opts, "缩放匹配", 9, theme.MUTED)
+        self.multiscale_label.pack(side="left")
         self.multiscale_var = tk.BooleanVar(value=bool(self.rule.get("multiscale", False)))
-        ms = ctk.CTkCheckBox(match_opts, text="允许图标尺寸变化",
-                             variable=self.multiscale_var, font=(theme.FONT, theme.fs(9)),
-                             checkbox_width=18, checkbox_height=18)
-        ms.pack(side="left", padx=(6, 0))
-        Tooltip(ms, "默认关闭。图标可能随窗口缩放或 DPI 变化时再开启；固定尺寸关闭可明显降低 CPU")
+        self.multiscale_check = ctk.CTkCheckBox(
+            match_opts, text="允许图标尺寸变化", variable=self.multiscale_var,
+            font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18)
+        self.multiscale_check.pack(side="left", padx=(6, 0))
+        Tooltip(self.multiscale_check, "默认关闭。图标可能随窗口缩放或 DPI 变化时再开启；固定尺寸关闭可明显降低 CPU")
+        self.yield_label = None
+        self.yield_check = None
         if self.scope != "node":
             self.yield_var = tk.BooleanVar(value=bool(self.rule.get("yield_to_script", True)))
-            label(match_opts, "监控让位", 9, theme.MUTED).pack(side="left", padx=(18, 0))
-            yield_cb = ctk.CTkCheckBox(
+            self.yield_label = label(match_opts, "监控让位", 9, theme.MUTED)
+            self.yield_label.pack(side="left", padx=(18, 0))
+            self.yield_check = ctk.CTkCheckBox(
                 match_opts, text="脚本监控同图案时让位", variable=self.yield_var,
                 font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18)
-            yield_cb.pack(side="left", padx=(6, 0))
-            Tooltip(yield_cb, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
+            self.yield_check.pack(side="left", padx=(6, 0))
+            Tooltip(self.yield_check, "后台规则含输入动作时，脚本监控步骤占用同一图案则跳过输入动作")
 
-        label(grid, "监控区域", 9, theme.MUTED).grid(
-            row=4, column=0, sticky="w", pady=(4, 2))
+        self.region_label = label(grid, "监控区域", 9, theme.MUTED)
+        self.region_label.grid(row=4, column=0, sticky="w", pady=(4, 2))
         region_box = ctk.CTkFrame(grid, fg_color="transparent")
         region_box.grid(row=4, column=1, columnspan=5, sticky="w",
                         padx=(6, 0), pady=(4, 2))
@@ -827,32 +1047,56 @@ class RuleDialog(CleanToplevel):
         self.text_panel = ctk.CTkFrame(top, fg_color=theme.CARD2, corner_radius=10)
         text_grid = ctk.CTkFrame(self.text_panel, fg_color="transparent")
         text_grid.pack(fill="x", padx=12, pady=8)
-        label(text_grid, "文字来源", 9, theme.MUTED).grid(row=0, column=0, sticky="w")
+        self.text_compare_label = label(text_grid, "比较", 9, theme.MUTED)
+        self.text_compare_label.grid(row=0, column=0, sticky="w")
+        compare_key = normalize_text_compare(self.rule.get("text_compare", "contains"))
+        self.text_compare_var = tk.StringVar(value=TEXT_COMPARE_LABELS[compare_key])
+        self.text_compare_menu = ctk.CTkOptionMenu(
+            text_grid, variable=self.text_compare_var, values=TEXT_COMPARE_LABEL_LIST,
+            width=110, height=28, fg_color=theme.CARD, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9)),
+            command=lambda _v: self._refresh_text_controls())
+        self.text_compare_menu.grid(row=0, column=1, sticky="w", padx=(6, 18))
+        self.text_source_label = label(text_grid, "比较值来源", 9, theme.MUTED)
+        self.text_source_label.grid(row=0, column=2, sticky="w")
         self.text_source_var = tk.StringVar(
-            value="输入文字" if str(self.rule.get("text_source", "clipboard")) == "input" else "剪贴板匹配")
-        ctk.CTkOptionMenu(
+            value="输入文本" if str(self.rule.get("text_source", "clipboard")) == "input" else "读取剪切板")
+        self.text_source_menu = ctk.CTkOptionMenu(
             text_grid, variable=self.text_source_var,
-            values=["剪贴板匹配", "输入文字"], width=116, height=28,
+            values=["输入文本", "读取剪切板"], width=116, height=28,
             fg_color=theme.CARD, button_color=theme.LINE,
             font=(theme.FONT, theme.fs(9)),
-            command=lambda _v: self._refresh_text_controls()).grid(
-                row=0, column=1, sticky="w", padx=(6, 18))
-        label(text_grid, "比较", 9, theme.MUTED).grid(row=0, column=2, sticky="w")
-        self.text_compare_var = tk.StringVar(
-            value="不包含" if str(self.rule.get("text_compare", "contains")) == "not_contains" else "包含")
-        ctk.CTkOptionMenu(
-            text_grid, variable=self.text_compare_var, values=["包含", "不包含"],
-            width=92, height=28, fg_color=theme.CARD, button_color=theme.LINE,
-            font=(theme.FONT, theme.fs(9))).grid(row=0, column=3, sticky="w", padx=(6, 18))
+            command=lambda _v: self._refresh_text_controls())
+        self.text_source_menu.grid(row=0, column=3, sticky="w", padx=(6, 18))
         self.ignore_case_var = tk.BooleanVar(value=bool(self.rule.get("ignore_case", True)))
-        ctk.CTkCheckBox(
+        self.ignore_case_check = ctk.CTkCheckBox(
             text_grid, text="忽略大小写", variable=self.ignore_case_var,
-            font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18).grid(
-                row=0, column=4, sticky="w")
+            font=(theme.FONT, theme.fs(9)), checkbox_width=18, checkbox_height=18)
+        self.ignore_case_check.grid(row=0, column=4, sticky="w")
         self.text_value_var = tk.StringVar(value=str(self.rule.get("text_value", "") or ""))
         self.text_value_entry = entry(
             text_grid, width=280, textvariable=self.text_value_var)
         self.text_value_entry.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(7, 0))
+        self.text_range_frame = ctk.CTkFrame(text_grid, fg_color="transparent")
+        self.text_range_frame.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(7, 0))
+        self.text_range_min_var = tk.StringVar(value=str(self.rule.get("text_range_min", "") or ""))
+        self.text_range_max_var = tk.StringVar(value=str(self.rule.get("text_range_max", "") or ""))
+        bounds_key = str(self.rule.get("text_range_bounds", "both") or "both")
+        self.text_range_bounds_var = tk.StringVar(
+            value=TEXT_RANGE_BOUNDS_LABELS.get(bounds_key, "包含两端"))
+        label(self.text_range_frame, "最小", 9, theme.MUTED).pack(side="left")
+        entry(self.text_range_frame, width=110, textvariable=self.text_range_min_var).pack(
+            side="left", padx=(4, 12))
+        label(self.text_range_frame, "最大", 9, theme.MUTED).pack(side="left")
+        entry(self.text_range_frame, width=110, textvariable=self.text_range_max_var).pack(
+            side="left", padx=(4, 12))
+        label(self.text_range_frame, "边界", 9, theme.MUTED).pack(side="left")
+        ctk.CTkOptionMenu(
+            self.text_range_frame, variable=self.text_range_bounds_var,
+            values=[label for label, _key in TEXT_RANGE_BOUNDS_OPTIONS],
+            width=116, height=28, fg_color=theme.CARD, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9))).pack(side="left", padx=(4, 0))
+        self.text_range_frame.grid_remove()
         text_grid.grid_columnconfigure(4, weight=1)
         self.clipboard_label = label(text_grid, "", 9, theme.MUTED, anchor="w")
         self.clipboard_label.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(7, 0))
@@ -1046,7 +1290,18 @@ class RuleDialog(CleanToplevel):
 
     def _refresh_match_source(self):
         text_mode = self.match_source_var.get() == "文字匹配"
+        try:
+            self.region_label.configure(text="识别区域" if text_mode else "监控区域")
+            self.btn_pick_region.configure(text="框选识别区域" if text_mode else "框选本监控区域")
+        except Exception:
+            pass
         if text_mode:
+            self.threshold_label.grid_remove()
+            self.threshold_box.grid_remove()
+            self.multiscale_label.pack_forget()
+            self.multiscale_check.pack_forget()
+            if self.yield_label is None:
+                self.match_opts.grid_remove()
             for widget in (self.icon_row, self.template_hint, self.tpl_box):
                 try:
                     widget.pack_forget()
@@ -1056,6 +1311,15 @@ class RuleDialog(CleanToplevel):
             self._refresh_text_controls()
             self.after(20, self._fit_height)
         else:
+            self.threshold_label.grid()
+            self.threshold_box.grid()
+            self.match_opts.grid()
+            if self.yield_label is not None:
+                self.multiscale_label.pack(side="left", before=self.yield_label)
+                self.multiscale_check.pack(side="left", padx=(6, 0), before=self.yield_label)
+            else:
+                self.multiscale_label.pack(side="left")
+                self.multiscale_check.pack(side="left", padx=(6, 0))
             self.text_panel.pack_forget()
             self.icon_row.pack(fill="x", padx=14, pady=(0, 6))
             self.template_hint.pack(anchor="w", padx=14, pady=(0, 4))
@@ -1064,9 +1328,35 @@ class RuleDialog(CleanToplevel):
 
     def _refresh_text_controls(self):
         source = self.text_source_var.get()
+        compare = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+        numeric = compare in NUMERIC_COMPARES
+        between = compare == "between"
+        single_numeric = compare in SINGLE_NUMERIC_COMPARES
         try:
-            if source == "剪贴板匹配":
-                self.text_value_entry.grid_remove()
+            self.text_value_entry.grid_remove()
+            self.clipboard_label.grid_remove()
+            self.text_range_frame.grid_remove()
+            if numeric:
+                self.ignore_case_check.grid_remove()
+            else:
+                self.ignore_case_check.grid()
+            if between:
+                self.text_source_var.set("输入文本")
+                self.text_source_label.grid_remove()
+                self.text_source_menu.grid_remove()
+                self.text_range_frame.grid()
+                return
+            if single_numeric:
+                self.text_source_var.set("输入文本")
+                self.text_source_label.grid_remove()
+                self.text_source_menu.grid_remove()
+                self.text_value_entry.configure(state="normal", placeholder_text="比较数值")
+                self.text_value_entry.grid()
+                return
+            self.text_source_label.grid()
+            self.text_source_menu.configure(state="normal")
+            self.text_source_menu.grid()
+            if source == "读取剪切板":
                 self.clipboard_label.grid()
                 text = read_clipboard_text()
                 if text is None:
@@ -1076,10 +1366,11 @@ class RuleDialog(CleanToplevel):
                     shown = " ".join(text.split())
                     preview = "当前剪贴板：%s" % (shown[:90] + ("…" if len(shown) > 90 else ""))
                     color = theme.MUTED
-                self.clipboard_label.configure(text=preview, text_color=color)
+                self.clipboard_label.configure(
+                    text=preview, text_color=color,
+                    fg_color=theme.CARD2, corner_radius=5)
             else:
-                self.clipboard_label.grid_remove()
-                self.text_value_entry.configure(state="normal")
+                self.text_value_entry.configure(state="normal", placeholder_text="")
                 self.text_value_entry.grid()
         except Exception:
             pass
@@ -1230,8 +1521,19 @@ class RuleDialog(CleanToplevel):
         self._drag_motion_id = None
         self._drag_release_id = None
 
+    def _action_icon_preview(self):
+        if self.match_source_var.get() == "文字匹配":
+            return self.region_shot
+        for tpl in self.templates:
+            img = load_image(resolve_image_path(tpl, (ROOT,)))
+            if img is not None:
+                return img
+        return self.region_shot
+
     def _add_action(self):
-        ActionDialog(self, {"type": "click"}, on_save=self._append_action)
+        ActionDialog(self, {"type": "click"}, on_save=self._append_action,
+                     allow_icon_positions=True,
+                     icon_preview_provider=self._action_icon_preview)
 
     def _append_action(self, action):
         self.actions.append(action)
@@ -1239,7 +1541,10 @@ class RuleDialog(CleanToplevel):
 
     def _edit_action(self, idx):
         if 0 <= idx < len(self.actions):
-            ActionDialog(self, self.actions[idx], on_save=lambda a, i=idx: self._replace_action(i, a))
+            ActionDialog(self, self.actions[idx],
+                         on_save=lambda a, i=idx: self._replace_action(i, a),
+                         allow_icon_positions=True,
+                         icon_preview_provider=self._action_icon_preview)
 
     def _replace_action(self, idx, action):
         if 0 <= idx < len(self.actions):
@@ -1281,7 +1586,8 @@ class RuleDialog(CleanToplevel):
         self.miss_scroll.capture_wheel()
 
     def _add_miss_action(self):
-        ActionDialog(self, {"type": "click"}, on_save=self._append_miss_action)
+        ActionDialog(self, {"type": "click"}, on_save=self._append_miss_action,
+                     allow_icon_positions=False)
 
     def _append_miss_action(self, action):
         self.miss_actions.append(action)
@@ -1290,7 +1596,8 @@ class RuleDialog(CleanToplevel):
     def _edit_miss_action(self, idx):
         if 0 <= idx < len(self.miss_actions):
             ActionDialog(self, self.miss_actions[idx],
-                         on_save=lambda a, i=idx: self._replace_miss_action(i, a))
+                         on_save=lambda a, i=idx: self._replace_miss_action(i, a),
+                         allow_icon_positions=False)
 
     def _replace_miss_action(self, idx, action):
         if 0 <= idx < len(self.miss_actions):
@@ -1306,8 +1613,24 @@ class RuleDialog(CleanToplevel):
         issues = []
         text_mode = self.match_source_var.get() == "文字匹配"
         if text_mode:
-            if self.text_source_var.get() == "输入文字" and not self.text_value_var.get().strip():
-                issues.append("输入文字模式必须填写目标文字")
+            compare = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+            if compare == "between":
+                low = parse_number(self.text_range_min_var.get())
+                high = parse_number(self.text_range_max_var.get())
+                bounds = TEXT_RANGE_BOUNDS_VALUES.get(
+                    self.text_range_bounds_var.get(), "both")
+                if low is None or high is None:
+                    issues.append("区间必须填写合法的最小值和最大值")
+                elif low > high:
+                    issues.append("区间最小值不能大于最大值")
+                elif low == high and bounds in ("left_closed", "right_closed", "open"):
+                    issues.append("当前边界下区间为空")
+            else:
+                if self.text_source_var.get() == "输入文本" and not self.text_value_var.get().strip():
+                    issues.append("输入文本模式必须填写目标文字")
+                if (compare in SINGLE_NUMERIC_COMPARES and self.text_source_var.get() == "输入文本"
+                        and parse_number(self.text_value_var.get()) is None):
+                    issues.append("数字比较必须填写一个合法数值")
             st = ocr_status()
             if not st.get("available"):
                 issues.append("文字识别不可用：%s" % st.get("error", "OCR 环境不完整"))
@@ -1330,12 +1653,16 @@ class RuleDialog(CleanToplevel):
         region = self._region_from_fields()
         if not valid_region(region):
             issues.append("请先框选本监控区域")
-        action_groups = [("命中动作", self.actions), ("消失动作", self.miss_actions)]
-        for title, acts in action_groups:
+        action_groups = [("命中动作", self.actions, True), ("消失动作", self.miss_actions, False)]
+        for title, acts, allow_icon in action_groups:
             for a in acts:
                 if (str(a.get("type")) == "script" and str(a.get("op", "run")) == "run"
                         and not a.get("path")):
                     issues.append("%s 中有“运行脚本”未选择脚本" % title)
+                if str(a.get("type", "")).lower() in ("click", "long_press", "move"):
+                    err = validate_action_position(a, allow_icon)
+                    if err:
+                        issues.append("%s：%s" % (title, err))
         return issues
 
     def _save(self):
@@ -1356,9 +1683,13 @@ class RuleDialog(CleanToplevel):
         r["fires_per_present"] = max(0, int(float(self.fires_var.get() or 0)))
         r["enabled"] = bool(self.enabled_var.get())
         r["match_source"] = "text" if self.match_source_var.get() == "文字匹配" else "image"
-        r["text_source"] = "input" if self.text_source_var.get() == "输入文字" else "clipboard"
+        r["text_source"] = "input" if self.text_source_var.get() == "输入文本" else "clipboard"
         r["text_value"] = self.text_value_var.get()
-        r["text_compare"] = "not_contains" if self.text_compare_var.get() == "不包含" else "contains"
+        r["text_compare"] = TEXT_COMPARE_VALUES.get(self.text_compare_var.get(), "contains")
+        r["text_range_min"] = self.text_range_min_var.get()
+        r["text_range_max"] = self.text_range_max_var.get()
+        r["text_range_bounds"] = TEXT_RANGE_BOUNDS_VALUES.get(
+            self.text_range_bounds_var.get(), "both")
         r["ignore_case"] = bool(self.ignore_case_var.get())
         r["templates"] = list(self.templates)
         r["template_rect"] = list(self.template_rect)
@@ -1397,7 +1728,7 @@ class RuleDialog(CleanToplevel):
     def _fit_height(self):
         """按内容实际高度收缩窗口，保证固定尺寸下刚好显示全部内容。"""
         if getattr(self, "match_source_var", None) is not None and self.match_source_var.get() == "文字匹配":
-            self.geometry("1000x900")
+            self.geometry("1000x920")
             return
         try:
             self.update_idletasks()
@@ -1850,7 +2181,8 @@ class RulesEditorBase(CleanToplevel):
         apply_window_icon(win)
         label(win, "所有常驻规则都不存在时执行（带 grace 宽限）", 11, theme.TEXT).pack(
             anchor="w", padx=16, pady=(14, 4))
-        al = ActionList(win, self.group.get("on_none_present") or [], height=260)
+        al = ActionList(win, self.group.get("on_none_present") or [], height=260,
+                       allow_icon_positions=False)
         al.pack(fill="both", expand=True, padx=16, pady=6)
         row = ctk.CTkFrame(win, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=10)

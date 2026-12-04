@@ -103,12 +103,14 @@ class BackgroundRuleEngine(threading.Thread):
             self._states[rid] = st
         return st
 
-    def _fire(self, rule: dict, actions, center):
+    def _fire(self, rule: dict, actions, center, rect=None):
         for act in actions or []:
             if not isinstance(act, dict):
                 continue
             item = dict(act)
             item["_center"] = list(center or (0, 0))
+            if rect:
+                item["_rect"] = list(rect)
             try:
                 self.on_action(str(rule.get("id", "")), item)
             except Exception as exc:
@@ -324,8 +326,11 @@ class BackgroundRuleEngine(threading.Thread):
                         suppressed_any = True
                 if not filtered:
                     continue
-                center = self._state(str(members[0].get("id", ""))).center
-                if self._fire({"id": owner_id}, filtered, center):
+                owner_state = self._state(str(members[0].get("id", "")))
+                center = owner_state.center
+                last_res = owner_state.last_res
+                rect = last_res.rect if last_res and last_res.w > 0 and last_res.h > 0 else None
+                if self._fire({"id": owner_id}, filtered, center, rect):
                     dispatched = True
                     if actions_have_input(filtered):
                         ARBITER.note_fire("background", keys, yields)

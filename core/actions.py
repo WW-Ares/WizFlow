@@ -28,6 +28,70 @@ class ActionContext:
     rule: dict
 
 
+POSITION_MODES = ("center", "rect_random", "icon_custom", "absolute")
+ICON_POSITION_MODES = frozenset(("center", "rect_random", "icon_custom"))
+POSITION_SUMMARY = {
+    "center": "图标中心",
+    "rect_random": "图标框内随机",
+    "icon_custom": "图标内自定义",
+    "absolute": "固定坐标",
+}
+TEXT_MODES = ("static", "random_number")
+
+
+def action_uses_icon_position(action: dict) -> bool:
+    return str((action or {}).get("position", "center") or "center") in ICON_POSITION_MODES
+
+
+def validate_action_position(action: dict, allow_icon_positions: bool = True) -> str:
+    mode = str((action or {}).get("position", "center") or "center")
+    if mode not in POSITION_MODES:
+        return "未知的位置类型：%s" % mode
+    if not allow_icon_positions and mode in ICON_POSITION_MODES:
+        return "消失或超时动作不能使用图标相关位置"
+    if mode == "icon_custom":
+        point = (action or {}).get("icon_point") or [0.5, 0.5]
+        try:
+            rx, ry = float(point[0]), float(point[1])
+        except Exception:
+            return "图标内自定义坐标无效"
+        if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
+            return "图标内自定义坐标必须在 0%-100% 之间"
+    return ""
+
+
+def _format_scaled_integer(value: int, places: int) -> str:
+    if places <= 0:
+        return str(int(value))
+    scale = 10 ** places
+    sign = "-" if value < 0 else ""
+    whole, frac = divmod(abs(int(value)), scale)
+    return "%s%d.%0*d" % (sign, whole, places, frac)
+
+
+def random_text_value(action: dict, rng=None) -> str:
+    rng = rng or random
+    lo = _num((action or {}).get("random_min", 0), 0)
+    hi = _num((action or {}).get("random_max", 0), 0)
+    if lo > hi:
+        raise ValueError("随机最小值不能大于最大值")
+    places = _num((action or {}).get("decimal_places", 0), 0)
+    if places not in (0, 1, 2):
+        raise ValueError("小数位数只能是 0、1、2")
+    scale = 10 ** places
+    value = rng.randint(lo * scale, hi * scale)
+    return _format_scaled_integer(value, places)
+
+
+def action_text_value(action: dict, rng=None) -> str:
+    mode = str((action or {}).get("text_mode", "static") or "static").lower()
+    if mode == "random_number":
+        return random_text_value(action, rng)
+    if mode not in TEXT_MODES:
+        raise ValueError("未知的文本模式：%s" % mode)
+    return str((action or {}).get("text", "") or "")
+
+
 def _num(v, default=0):
     try:
         return int(float(v))
@@ -44,18 +108,36 @@ def _offset(action):
 
 
 def resolve_position(action, match: MatchResult) -> tuple[int, int]:
-    mode = str(action.get("position", "center"))
+    mode = str(action.get("position", "center") or "center")
+    if mode not in POSITION_MODES:
+        raise ValueError("未知的位置类型：%s" % mode)
     ox, oy = _offset(action)
     if mode == "absolute":
         p = action.get("point") or [0, 0]
         return _num(p[0]) + ox, _num(p[1]) + oy
+    x, y, w, h = match.rect
+    if w <= 0 or h <= 0:
+        raise ValueError("图标位置不可用")
     if mode == "rect_random":
-        x, y, w, h = match.rect
-        return x + random.randint(0, max(0, w - 1)) + ox, y + random.randint(0, max(0, h - 1)) + oy
-    if mode == "top_left":
-        return match.x + ox, match.y + oy
+        return (x + random.randint(0, w - 1) + ox,
+                y + random.randint(0, h - 1) + oy)
+    if mode == "icon_custom":
+        rx, ry = _icon_point(action)
+        return (x + round(rx * (w - 1)) + ox,
+                y + round(ry * (h - 1)) + oy)
     cx, cy = match.center
     return cx + ox, cy + oy
+
+
+def _icon_point(action) -> tuple[float, float]:
+    point = action.get("icon_point") or [0.5, 0.5]
+    try:
+        rx, ry = float(point[0]), float(point[1])
+    except Exception as exc:
+        raise ValueError("图标内自定义坐标无效") from exc
+    if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
+        raise ValueError("图标内自定义坐标必须在 0%-100% 之间")
+    return rx, ry
 
 
 def _do_click(player, action, match):
@@ -234,6 +316,7 @@ def execute_actions(player, actions, ctx: ActionContext) -> str:
             return "stopped"
         typ = str(action.get("type", "")).lower()
         lease = INPUT_BROKER.try_player() if typ in input_types else None
+        r = "ok"
         try:
             if lease is not None and not lease.__enter__():
                 return "input_busy"
@@ -250,7 +333,7 @@ def execute_actions(player, actions, ctx: ActionContext) -> str:
             elif typ == "key":
                 r = _do_key(player, action)
             elif typ == "text":
-                player._type_text(str(action.get("text", "")))
+                player._type_text(action_text_value(action))
                 r = "ok"
             elif typ == "script":
                 r = _do_script(player, action, ctx)
@@ -285,9 +368,7 @@ def action_summary(a: dict) -> str:
             str(a.get("button", "left")), "左键")
         clicks = max(1, _num(a.get("clicks", 1), 1))
         style = "长按" if t == "long_press" else {1: "单击", 2: "双击", 3: "三击"}.get(clicks, "单击")
-        pos = {"center": "图标中心", "rect_random": "图标内随机", "top_left": "左上角",
-               "absolute": "固定位置", "follow": "偏移跟随"}.get(
-            str(a.get("position", "center")), "图标中心")
+        pos = POSITION_SUMMARY.get(str(a.get("position", "center")), "图标中心")
         return "鼠标 %s%s · %s" % (b, style, pos)
     if t == "wheel":
         direction = "下滚" if str(a.get("direction", "up")) == "down" else "上滚"
@@ -306,9 +387,15 @@ def action_summary(a: dict) -> str:
     if t == "stop":
         return "停止"
     if t == "text":
+        mode = str(a.get("text_mode", "static") or "static").lower()
+        if mode == "random_number":
+            places = max(0, min(2, _num(a.get("decimal_places", 0), 0)))
+            return "输入随机数 %s-%s · %d位小数" % (
+                _num(a.get("random_min", 0), 0), _num(a.get("random_max", 0), 0), places)
         return "输入文本"
     if t == "move":
-        return "移动"
+        pos = POSITION_SUMMARY.get(str(a.get("position", "center")), "图标中心")
+        return "移动·%s" % pos
     if t == "drag":
         return "拖拽"
     return t or "动作"
@@ -324,7 +411,7 @@ def execute_input(action: dict, center=None, stop_event=None, dry_run: bool = Fa
     if t in ("click", "long_press", "wheel", "move", "drag", "key"):
         return _input_action(action, center, stop_event, dry_run)
     if t == "text":
-        type_text(str(action.get("text", "") or ""))
+        type_text(action_text_value(action))
         return "ok"
     if t == "notify":
         log("规则通知: %s" % (action.get("text", "") or ""))
@@ -342,7 +429,9 @@ def _input_wait(ms: int, stop_event=None) -> bool:
 
 
 def _input_point(action: dict, center):
-    pos = str(action.get("position", "center")).lower()
+    pos = str(action.get("position", "center") or "center").lower()
+    if pos not in POSITION_MODES:
+        raise ValueError("未知的位置类型：%s" % pos)
     off = action.get("offset") or [0, 0]
     try:
         ox, oy = int(off[0]), int(off[1])
@@ -351,17 +440,25 @@ def _input_point(action: dict, center):
     if pos == "absolute":
         p = action.get("point") or [0, 0]
         return _num(p[0]) + ox, _num(p[1]) + oy
+    rect = action.get("_rect") or []
+    try:
+        mx, my, mw, mh = [int(v) for v in rect[:4]]
+    except Exception:
+        mx = my = mw = mh = 0
+    if pos == "icon_custom":
+        if mw <= 0 or mh <= 0:
+            raise ValueError("后台动作缺少当前图标位置")
+        rx, ry = _icon_point(action)
+        return mx + round(rx * (mw - 1)) + ox, my + round(ry * (mh - 1)) + oy
     if not center:
         return _num(action.get("point_x", 0)) + ox, _num(action.get("point_y", 0)) + oy
     cx, cy = int(center[0]), int(center[1])
-    if pos == "follow":
-        return cx + ox, cy + oy
     if pos == "rect_random":
-        rx = max(1, _num(action.get("rect_w", 10), 10))
-        ry = max(1, _num(action.get("rect_h", 10), 10))
-        return cx + random.randint(-rx // 2, rx // 2), cy + random.randint(-ry // 2, ry // 2)
-    if pos == "top_left":
-        return cx + ox, cy + oy
+        rw = mw or max(1, _num(action.get("rect_w", 10), 10))
+        rh = mh or max(1, _num(action.get("rect_h", 10), 10))
+        base_x = mx if mw > 0 else cx - rw // 2
+        base_y = my if mh > 0 else cy - rh // 2
+        return base_x + random.randint(0, rw - 1), base_y + random.randint(0, rh - 1)
     rx = abs(_num(action.get("random_x", 0), 0))
     ry = abs(_num(action.get("random_y", 0), 0))
     x, y = cx + ox, cy + oy

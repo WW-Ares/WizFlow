@@ -10,10 +10,13 @@ from .widgets import AutoScrollFrame, label
 
 
 class ActionList(ctk.CTkFrame):
-    def __init__(self, master, actions=None, height=110, inline: bool = False):
+    def __init__(self, master, actions=None, height=110, inline: bool = False,
+                 allow_icon_positions: bool = True, icon_preview_provider=None):
         super().__init__(master, fg_color="transparent")
         self.actions = [dict(a) for a in (actions or []) if isinstance(a, dict)]
         self.inline = inline
+        self.allow_icon_positions = bool(allow_icon_positions)
+        self.icon_preview_provider = icon_preview_provider
         self.height = height
         self._drag_idx = None
         self._motion_id = None
@@ -108,7 +111,9 @@ class ActionList(ctk.CTkFrame):
         self._drag_idx = None
 
     def _add(self):
-        ActionDialog(self, {"type": "click"}, on_save=self._append, inline=self.inline)
+        ActionDialog(self, {"type": "click"}, on_save=self._append, inline=self.inline,
+                     allow_icon_positions=self.allow_icon_positions,
+                     icon_preview_provider=self.icon_preview_provider)
 
     def _append(self, action):
         self.actions.append(dict(action))
@@ -118,7 +123,9 @@ class ActionList(ctk.CTkFrame):
         if 0 <= idx < len(self.actions):
             ActionDialog(self, self.actions[idx],
                          on_save=lambda a, i=idx: self._replace(i, a),
-                         inline=self.inline)
+                         inline=self.inline,
+                         allow_icon_positions=self.allow_icon_positions,
+                         icon_preview_provider=self.icon_preview_provider)
 
     def _replace(self, idx, action):
         if 0 <= idx < len(self.actions):

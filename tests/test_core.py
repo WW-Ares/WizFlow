@@ -1757,6 +1757,148 @@ def test_text_match_contains_and_not_contains():
     return "text contains/not_contains + clipboard + OCR confusable ok"
 
 
+def test_action_icon_custom_and_random_text():
+    import random
+    import re
+    from app.rules_window import HIT_POSITION_LABELS, MISS_POSITION_LABELS
+    from core.actions import (action_summary, action_text_value, _input_point,
+                              random_text_value, resolve_position,
+                              validate_action_position)
+    from core.screen import MatchResult
+
+    match = MatchResult(score=1.0, x=100, y=50, w=40, h=20)
+    custom = {"position": "icon_custom", "icon_point": [0.5, 0.5]}
+    assert resolve_position(custom, match) == (120, 60)
+    assert validate_action_position(custom, True) == ""
+    assert validate_action_position(custom, False)
+    assert action_summary({"type": "click", "clicks": 1, "position": "icon_custom"}).endswith("图标内自定义")
+
+    assert "图标内自定义" in HIT_POSITION_LABELS
+    assert "偏移跟随" not in HIT_POSITION_LABELS
+    assert "图标左上角" not in HIT_POSITION_LABELS
+    assert MISS_POSITION_LABELS == ("固定坐标",)
+    assert action_summary({"type": "move", "position": "icon_custom"}).endswith("图标内自定义")
+    assert _input_point({"position": "icon_custom", "icon_point": [0.5, 0.5],
+                         "_rect": [100, 50, 40, 20]}, (120, 60)) == (120, 60)
+    assert "随机数" in action_summary({"type": "text", "text_mode": "random_number",
+                                       "random_min": 100, "random_max": 500,
+                                       "decimal_places": 2})
+
+    integer = random_text_value({
+        "text_mode": "random_number", "random_min": 100, "random_max": 500,
+        "decimal_places": 0}, random.Random(7))
+    assert re.fullmatch(r"\d+", integer) and 100 <= int(integer) <= 500
+    decimal = random_text_value({
+        "text_mode": "random_number", "random_min": 100, "random_max": 500,
+        "decimal_places": 2}, random.Random(7))
+    assert re.fullmatch(r"\d+\.\d{2}", decimal) and 100 <= float(decimal) <= 500
+    assert action_text_value({"text_mode": "static", "text": "ABC"}) == "ABC"
+    try:
+        random_text_value({"random_min": 9, "random_max": 1, "decimal_places": 0})
+        raise AssertionError("invalid range accepted")
+    except ValueError:
+        pass
+    try:
+        random_text_value({"random_min": 1, "random_max": 2, "decimal_places": 3})
+        raise AssertionError("invalid decimal places accepted")
+    except ValueError:
+        pass
+    return "icon custom position + independent random text ok"
+
+
+def test_text_match_numeric_comparisons():
+    from unittest.mock import patch
+    from core.monitor_rules import match_rule, normalize_rule
+    from core.ocr import OcrLine, OcrResult
+    from core.text_match import extract_numbers, parse_number
+    from core.screen import TemplateMatcher
+
+    assert str(parse_number("1,234.50")) == "1234.50"
+    assert [str(v) for v in extract_numbers("金币 1,234.50 / 88")] == ["1234.50", "88"]
+    frame = np.zeros((60, 240, 3), np.uint8)
+    region = [10, 20, 240, 60]
+    ocr_result = OcrResult(
+        "金币 1234.50 钻石 88",
+        [OcrLine("金币 1234.50 钻石 88", 3, 4, 160, 22)],
+        "zh-Hans-CN", 2.0,
+    )
+
+    def match(compare, target, text="金币 1234.50 钻石 88", **extra):
+        values = {
+            "region": region, "match_source": "text", "text_source": "input",
+            "text_value": target, "text_compare": compare, "ignore_case": True,
+        }
+        values.update(extra)
+        rule = normalize_rule(values)
+        result = OcrResult(text, [OcrLine(text, 3, 4, 160, 22)], "zh-Hans-CN", 2.0)
+        with patch("core.text_match.recognize", return_value=result):
+            return match_rule(TemplateMatcher(), frame, region, rule)
+
+    assert match("gt", "1000").score == 1.0
+    assert match("gte", "1234.50").score == 1.0
+    assert match("eq", "1234.5").score == 1.0
+    assert match("lte", "88").score == 1.0
+    assert match("lt", "88").score == 0.0
+    assert match("gt", "1000").rect == (13, 24, 160, 22)
+    assert match("eq", "100", text="编号1000").score == 0.0
+    assert match("ne", "999").score == 1.0
+    assert match("ne", "88").score == 0.0
+    assert match("between", "", text="数值 150",
+                 text_range_min="100", text_range_max="200",
+                 text_range_bounds="both").score == 1.0
+    assert match("between", "", text="数值 100",
+                 text_range_min="100", text_range_max="200",
+                 text_range_bounds="both").score == 1.0
+    assert match("between", "", text="数值 100",
+                 text_range_min="100", text_range_max="200",
+                 text_range_bounds="open").score == 0.0
+    assert match("between", "", text="数值 200",
+                 text_range_min="100", text_range_max="200",
+                 text_range_bounds="left_closed").score == 0.0
+    assert match("between", "", text="数值 200",
+                 text_range_min="100", text_range_max="200",
+                 text_range_bounds="right_closed").score == 1.0
+    range_invalid = normalize_rule({
+        "region": region, "match_source": "text", "text_compare": "between",
+        "text_range_min": "500", "text_range_max": "100",
+    })
+    with patch("core.text_match.recognize", return_value=ocr_result):
+        result = match_rule(TemplateMatcher(), frame, region, range_invalid)
+    assert result.error == "区间最小值不能大于最大值", result
+    range_empty = normalize_rule({
+        "region": region, "match_source": "text", "text_compare": "between",
+        "text_range_min": "100", "text_range_max": "100",
+        "text_range_bounds": "open",
+    })
+    with patch("core.text_match.recognize", return_value=ocr_result):
+        result = match_rule(TemplateMatcher(), frame, region, range_empty)
+    assert result.error == "当前边界下区间为空", result
+    contains = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "input",
+        "text_value": "100", "text_compare": "contains", "ignore_case": True,
+    })
+    with patch("core.text_match.recognize", return_value=OcrResult(
+            "编号1000", [OcrLine("编号1000", 0, 0, 80, 20)], "zh", 1)):
+        assert match_rule(TemplateMatcher(), frame, region, contains).score == 1.0
+    assert match("gt", "100", text="没有数字").score == 0.0
+    invalid = normalize_rule({
+        "region": region, "match_source": "text", "text_source": "input",
+        "text_value": "abc", "text_compare": "gt",
+    })
+    with patch("core.text_match.recognize", return_value=ocr_result):
+        result = match_rule(TemplateMatcher(), frame, region, invalid)
+    assert result.error == "比较数值无效", result
+    assert normalize_rule({"text_compare": "gte"})["text_compare"] == "gte"
+    assert normalize_rule({"text_compare": "ne"})["text_compare"] == "ne"
+    ranged = normalize_rule({
+        "text_compare": "between", "text_range_min": "100",
+        "text_range_max": "500", "text_range_bounds": "left_closed",
+    })
+    assert ranged["text_range_min"] == "100" and ranged["text_range_max"] == "500"
+    assert ranged["text_range_bounds"] == "left_closed"
+    return "numeric text comparisons + not-equal + range ok"
+
+
 def test_event_mouse_click_sequences():
     from app.event_editor import build_mouse_click_events
     single = build_mouse_click_events("left", "单击", 10, 20, 5)
@@ -1897,6 +2039,8 @@ def main():
              test_match_rule_uses_own_region_crop,
              test_mouse_click_modes_include_double_and_long_press,
              test_text_match_contains_and_not_contains,
+             test_action_icon_custom_and_random_text,
+             test_text_match_numeric_comparisons,
              test_event_mouse_click_sequences,
              test_rule_priority_1_to_10_migration,
              test_rule_note_preserved,
