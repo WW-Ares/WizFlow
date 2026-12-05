@@ -11,7 +11,7 @@ from pathlib import Path
 
 APP_NAME = "WizFlow"
 APP_ID = "WizFlow.Desktop"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.2.0"
 
 
 def app_dir() -> Path:
@@ -53,6 +53,7 @@ DEFAULTS = {
     "vdisplay": False,
     "vdisplay_parsec": False,
     "pause_rules_on_play": True,
+    "click_effect_playback": False,
     "ocr": {
         "model_size": "small",
         "thread_mode": "auto",

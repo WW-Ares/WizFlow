@@ -675,6 +675,11 @@ class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, 
                         self._apply_player_done(msg[1])
                 elif kind == "player_trace":
                     self._apply_player_trace(msg[1])
+                elif kind == "click_effect":
+                    self._show_click_effect(
+                        msg[1], msg[2],
+                        msg[3] if len(msg) > 3 else "left",
+                        msg[4] if len(msg) > 4 else "single")
                 elif kind == "autostart_script":
                     self._start_script_loaded(msg[1], msg[3], msg[2])
                 elif kind == "hotkey":
@@ -936,6 +941,13 @@ class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, 
             else:
                 set_awake(False)
             try:
+                manager = getattr(self, "_click_effect_manager", None)
+                if manager is not None:
+                    manager.close()
+                    self._click_effect_manager = None
+            except Exception:
+                pass
+            try:
                 from core import vdisplay_parsec as vp
                 if vp.virtual.enabled or vp.active_count() > 0:
                     vp.ensure_off(wait_ms=1200)
@@ -1065,7 +1077,7 @@ class App(RecordPageMixin, MonitorPageMixin, GuidePageMixin, SettingsPageMixin, 
             self.update()
         except Exception:
             pass
-        delay = {"record": 500, "monitor": 2400, "settings": 1900}.get(page, 1200)
+        delay = {"record": 500, "monitor": 2400, "settings": 3200}.get(page, 1200)
         self.after(delay, lambda p=page: self._ui_smoke_capture(p))
 
     def _ui_smoke_capture(self, page: str):

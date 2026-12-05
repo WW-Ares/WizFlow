@@ -30,7 +30,8 @@ from .action_list import ActionList
 from .async_task import BackgroundTask
 from core.screen import (TemplateMatcher, grab, load_image, resolve_image_path,
                          to_ctk_image)
-from .widgets import AutoScrollFrame, Tooltip, center_window, label, native_label
+from .widgets import (AutoScrollFrame, Tooltip, bind_combobox_open, center_window,
+                      label, native_label)
 from .window_icon import apply_window_icon
 
 KIND_CLICK = "鼠标点击"
@@ -38,6 +39,7 @@ KIND_MOVE = "鼠标移动"
 KIND_WHEEL = "滚轮"
 KIND_KEY = "键盘按键"
 KIND_TEXT = "文本输入"
+KIND_OCR_CAPTURE = "文字获取"
 KIND_WAIT = "等待"
 KIND_MONITOR = "监控图像/文字"
 KIND_GROUP = "监控组（多规则）"
@@ -45,7 +47,14 @@ KIND_SCRIPT = "运行脚本"
 KIND_RAW = "原始 JSON"
 
 KINDS = [KIND_CLICK, KIND_MOVE, KIND_WHEEL, KIND_KEY, KIND_TEXT,
-         KIND_WAIT, KIND_MONITOR, KIND_GROUP, KIND_SCRIPT, KIND_RAW]
+         KIND_OCR_CAPTURE, KIND_WAIT, KIND_MONITOR, KIND_GROUP, KIND_SCRIPT, KIND_RAW]
+
+OCR_EMPTY_OPTIONS = {
+    "保持剪贴板不变": "keep",
+    "清空剪贴板": "clear",
+    "停止脚本": "stop",
+}
+OCR_EMPTY_REVERSE = {v: k for k, v in OCR_EMPTY_OPTIONS.items()}
 
 BUTTONS = [("左键", "left"), ("右键", "right"), ("中键", "middle"),
            ("侧键1", "x1"), ("侧键2", "x2")]
@@ -119,13 +128,13 @@ def build_key_events(combo: str, mode: str = "按下并抬起",
                 "action": [int(k), n, 1 if int(k) in EXTENDED_VKS else 0], "delay": d}
 
     first = float(delay_ms)
-    if mode in ("按下", "按下并抬起"):
+    if mode in ("按下", "按下并抬起", "长按"):
         for m in mod_keys:
             out.append(key_ev(MOD_VKS[m], m, "down", first))
             first = 0
         out.append(key_ev(vk, main_name, "down", first))
         first = 0
-        if mode == "按下并抬起":
+        if mode in ("按下并抬起", "长按"):
             out.append(key_ev(vk, main_name, "up", hold))
             for m in reversed(mod_keys):
                 out.append(key_ev(MOD_VKS[m], m, "up", 0))
@@ -137,10 +146,12 @@ def build_key_events(combo: str, mode: str = "按下并抬起",
 
 
 class EventEditorDialog(ctk.CTkToplevel):
-    def __init__(self, master, event: dict | None = None, script_dir: Path | None = None):
+    def __init__(self, master, event: dict | None = None, script_dir: Path | None = None,
+                 key_pair: bool = False):
         super().__init__(master)
         self.master_app = master
         self.event = dict(event or {})
+        self.key_pair = bool(key_pair)
         self.script_dir = Path(script_dir) if script_dir else SCRIPTS_DIR
         self.result: list[dict] | None = None
         self.vars: dict[str, tk.StringVar] = {}
@@ -235,6 +246,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         combo = ttk.Combobox(
             parent, textvariable=variable, values=values, state="readonly",
             width=width, style="WF.TCombobox", font=(theme.FONT, theme.fs(9)))
+        bind_combobox_open(combo)
         if command is not None:
             combo.bind("<<ComboboxSelected>>",
                        lambda _e: command(variable.get()), add="+")
@@ -275,6 +287,8 @@ class EventEditorDialog(ctk.CTkToplevel):
             return KIND_RAW
         if typ == "monitor_group":
             return KIND_GROUP
+        if typ == "ocr_capture":
+            return KIND_OCR_CAPTURE
         if typ == "wait":
             return KIND_WAIT
         if typ == "script":
@@ -315,6 +329,8 @@ class EventEditorDialog(ctk.CTkToplevel):
             self._build_key()
         elif kind == KIND_TEXT:
             self._build_text()
+        elif kind == KIND_OCR_CAPTURE:
+            self._build_ocr_capture()
         elif kind == KIND_WAIT:
             self._build_wait()
         elif kind == KIND_MONITOR:
@@ -486,18 +502,43 @@ class EventEditorDialog(ctk.CTkToplevel):
         row = self._row()
         self._field_label(row, "动作方式")
         self.vars["mode"] = tk.StringVar(value="按下并抬起")
-        if action:
+        hold_default = 40
+        if self.key_pair:
+            try:
+                hold_default = max(1, int(float(self.event.get("_key_hold_ms", 40) or 40)))
+            except Exception:
+                hold_default = 40
+            self.vars["mode"].set("长按" if hold_default > 100 else "按下并抬起")
+        elif action:
             at = str(self.event.get("action_type", "")).lower()
             self.vars["mode"].set("抬起" if at.endswith("up") else "按下")
-        ctk.CTkOptionMenu(row, variable=self.vars["mode"], values=["按下并抬起", "按下", "抬起"],
-                          width=130, height=30, fg_color=theme.CARD,
-                          button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
-                          font=(theme.FONT, theme.fs(11))).pack(side="left")
-        label(row, "按住", 10, theme.MUTED).pack(side="left", padx=(12, 0))
-        self.vars["hold"] = tk.StringVar(value="40")
-        self._entry(row, 66, self.vars["hold"]).pack(side="left", padx=4)
-        label(row, "毫秒", 10, theme.MUTED).pack(side="left")
+        self.key_mode_menu = ctk.CTkOptionMenu(
+            row, variable=self.vars["mode"],
+            values=["按下并抬起", "长按", "按下", "抬起"],
+            width=130, height=30, fg_color=theme.CARD,
+            button_color=theme.LINE, dropdown_fg_color=theme.CARD2,
+            font=(theme.FONT, theme.fs(11)),
+            command=lambda _v: self._refresh_key_hold_field())
+        self.key_mode_menu.pack(side="left")
+        self.key_hold_row = self._row(pack=False)
+        label(self.key_hold_row, "长按", 10, theme.MUTED).pack(side="left", padx=(12, 0))
+        self.vars["hold"] = tk.StringVar(value=str(hold_default))
+        self._entry(self.key_hold_row, 66, self.vars["hold"]).pack(side="left", padx=4)
+        label(self.key_hold_row, "毫秒", 10, theme.MUTED).pack(side="left")
+        self._refresh_key_hold_field()
         self._hint("支持单键和组合键（Ctrl / Alt / Shift / Win）。录制时会临时停用 F6~F8 热键。")
+
+    def _refresh_key_hold_field(self):
+        if not hasattr(self, "key_hold_row"):
+            return
+        try:
+            if self.vars["mode"].get() == "长按":
+                if not self.key_hold_row.winfo_manager():
+                    self.key_hold_row.pack(fill="x", pady=5)
+            else:
+                self.key_hold_row.pack_forget()
+        except Exception:
+            pass
 
     def _clear_key(self):
         self._key_combo = ""
@@ -534,6 +575,236 @@ class EventEditorDialog(ctk.CTkToplevel):
         action = self.event.get("action")
         if action:
             self.text_box.insert("1.0", str(action))
+
+    def _build_ocr_capture(self):
+        ev = self.event
+        region = list(ev.get("region") or [0, 0, 0, 0])
+        region += [0] * max(0, 4 - len(region))
+        self._ocr_capture_preview_frame = None
+        self._ocr_capture_preview_region = []
+        self._ocr_capture_img = None
+        self._ocr_test_running = False
+
+        card = ctk.CTkFrame(self.body, fg_color=theme.CARD, corner_radius=14,
+                            border_width=1, border_color=theme.LINE)
+        card.pack(fill="x", padx=4, pady=(6, 8))
+        label(card, "识别区域", 11, theme.TEXT).pack(anchor="w", padx=12, pady=(10, 4))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=12, pady=(0, 6))
+        for key, title, value in (("ocr_x", "X", region[0]), ("ocr_y", "Y", region[1]),
+                                  ("ocr_w", "宽", region[2]), ("ocr_h", "高", region[3])):
+            label(row, title, 9, theme.MUTED).pack(side="left", padx=(0, 3))
+            self.vars[key] = tk.StringVar(value=str(int(value)))
+            self._entry(row, 66, self.vars[key]).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(row, text="框选区域", width=90, height=28,
+                      fg_color=theme.ACCENT, text_color="#04121f",
+                      font=(theme.FONT, theme.fs(9), "bold"),
+                      command=self._pick_ocr_capture_region).pack(side="left", padx=(2, 4))
+        ctk.CTkButton(row, text="刷新预览", width=90, height=28,
+                      fg_color=theme.CARD2, hover_color=theme.LINE,
+                      font=(theme.FONT, theme.fs(9)),
+                      command=self._refresh_ocr_capture_thumb).pack(side="left")
+        self.ocr_preview_label = ctk.CTkLabel(
+            card, text="框选后自动预览", font=(theme.FONT, theme.fs(9)),
+            text_color=theme.MUTED, width=520, height=150,
+            fg_color=theme.CARD2, corner_radius=8)
+        self.ocr_preview_label.pack(fill="x", padx=12, pady=(2, 10))
+
+        result_card = ctk.CTkFrame(self.body, fg_color=theme.CARD, corner_radius=14,
+                                   border_width=1, border_color=theme.LINE)
+        result_card.pack(fill="x", padx=4, pady=(0, 8))
+        result_head = ctk.CTkFrame(result_card, fg_color="transparent")
+        result_head.pack(fill="x", padx=12, pady=(9, 4))
+        label(result_head, "识别结果", 11, theme.TEXT).pack(side="left")
+        self.ocr_test_button = ctk.CTkButton(
+            result_head, text="识别测试", width=96, height=28,
+            fg_color=theme.PURPLE, text_color="white",
+            font=(theme.FONT, theme.fs(9), "bold"), command=self._test_ocr_capture)
+        self.ocr_test_button.pack(side="right")
+        self.ocr_result_box = ctk.CTkTextbox(
+            result_card, height=105, fg_color=theme.CARD2, border_width=1,
+            border_color=theme.LINE, text_color=theme.TEXT,
+            font=(theme.MONO, theme.fs(9)), wrap="word")
+        self.ocr_result_box.pack(fill="x", padx=12, pady=(0, 10))
+        self.ocr_result_box.insert("1.0", "点击“识别测试”查看当前区域 OCR 结果")
+        self.ocr_result_box.configure(state="disabled")
+
+        opt_card = ctk.CTkFrame(self.body, fg_color=theme.CARD, corner_radius=14,
+                                border_width=1, border_color=theme.LINE)
+        opt_card.pack(fill="x", padx=4, pady=(0, 6))
+        label(opt_card, "结果处理", 11, theme.TEXT).pack(anchor="w", padx=12, pady=(9, 4))
+        opt_row = ctk.CTkFrame(opt_card, fg_color="transparent")
+        opt_row.pack(fill="x", padx=12, pady=(0, 8))
+        trim_var = tk.BooleanVar(value=bool(ev.get("trim", True)))
+        preserve_var = tk.BooleanVar(value=bool(ev.get("preserve_lines", True)))
+        self._auto_vars["ocr_trim"] = trim_var
+        self._auto_vars["ocr_preserve_lines"] = preserve_var
+        ctk.CTkSwitch(opt_row, text="去除首尾空白", variable=trim_var,
+                      font=(theme.FONT, theme.fs(9)), text_color=theme.TEXT,
+                      progress_color=theme.ACCENT).pack(side="left")
+        ctk.CTkSwitch(opt_row, text="保留 OCR 分行", variable=preserve_var,
+                      font=(theme.FONT, theme.fs(9)), text_color=theme.TEXT,
+                      progress_color=theme.ACCENT).pack(side="left", padx=(14, 0))
+        empty_row = ctk.CTkFrame(opt_card, fg_color="transparent")
+        empty_row.pack(fill="x", padx=12, pady=(0, 10))
+        label(empty_row, "空结果", 9, theme.MUTED).pack(side="left")
+        empty_key = str(ev.get("empty_policy", "keep") or "keep").lower()
+        self.vars["empty_policy"] = tk.StringVar(
+            value=OCR_EMPTY_REVERSE.get(empty_key, "保持剪贴板不变"))
+        ctk.CTkOptionMenu(
+            empty_row, variable=self.vars["empty_policy"],
+            values=list(OCR_EMPTY_OPTIONS.keys()), width=150, height=28,
+            fg_color=theme.CARD2, button_color=theme.LINE,
+            font=(theme.FONT, theme.fs(9))).pack(side="left", padx=(8, 0))
+        self._hint("到达该节点时截取识别区域，调用当前 Small OCR 模型，并将处理后的文字写入剪贴板。",
+                   parent=opt_card)
+        self.after(120, self._refresh_ocr_capture_thumb)
+        self.after(160, self._fit_ocr_capture_window)
+
+    def _ocr_capture_region(self):
+        try:
+            x = int(float(self.vars["ocr_x"].get() or 0))
+            y = int(float(self.vars["ocr_y"].get() or 0))
+            w = int(float(self.vars["ocr_w"].get() or 0))
+            h = int(float(self.vars["ocr_h"].get() or 0))
+        except Exception:
+            return None
+        if w <= 0 or h <= 0:
+            return None
+        return [x, y, w, h]
+
+    def _set_ocr_capture_region(self, rect):
+        for key, val in zip(("ocr_x", "ocr_y", "ocr_w", "ocr_h"), rect):
+            self.vars[key].set(str(int(val)))
+        self._refresh_ocr_capture_thumb()
+
+    def _pick_ocr_capture_region(self):
+        if self._region_picker_active:
+            return
+        self._region_picker_active = True
+        initial = self._ocr_capture_region()
+        from .rules_window import (_hide_window_chain_alpha, _program_window_chain,
+                                   _restore_window_chain_alpha)
+        root, windows = _program_window_chain(self)
+        states = _hide_window_chain_alpha(root, windows)
+
+        def restore():
+            _restore_window_chain_alpha(states, focus=self)
+            self._region_picker_active = False
+            self.after(80, self._refresh_ocr_capture_thumb)
+
+        def done(rect, capture=False):
+            self._set_ocr_capture_region(rect)
+            self.after(40, restore)
+
+        def cancelled():
+            self.after(40, restore)
+
+        self.after(100, lambda: RegionPicker(
+            self, rect=initial, on_confirm=done, on_cancel=cancelled))
+
+    def _refresh_ocr_capture_thumb(self):
+        if not hasattr(self, "ocr_preview_label"):
+            return
+        region = self._ocr_capture_region()
+        if not region:
+            self._ocr_capture_preview_frame = None
+            self._ocr_capture_preview_region = []
+            self._clear_preview_image(
+                self.ocr_preview_label, "_ocr_capture_img", "未设置识别区域")
+            return
+        try:
+            frame = grab(tuple(region))
+            if frame is None or frame.size == 0:
+                raise ValueError("空画面")
+            self._ocr_capture_preview_frame = frame.copy()
+            self._ocr_capture_preview_region = list(region)
+            from PIL import Image
+            pil = to_ctk_image(frame)
+            pil.thumbnail((520, 150), Image.LANCZOS)
+            cimg = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
+            self._set_preview_image(self.ocr_preview_label, "_ocr_capture_img", cimg)
+        except Exception as exc:
+            self._ocr_capture_preview_frame = None
+            self._ocr_capture_preview_region = []
+            self._clear_preview_image(
+                self.ocr_preview_label, "_ocr_capture_img", "预览失败：%s" % exc)
+
+    def _set_ocr_capture_result(self, text):
+        if not hasattr(self, "ocr_result_box"):
+            return
+        try:
+            self.ocr_result_box.configure(state="normal")
+            self.ocr_result_box.delete("1.0", "end")
+            self.ocr_result_box.insert("1.0", str(text or ""))
+            self.ocr_result_box.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _test_ocr_capture(self):
+        if getattr(self, "_ocr_test_running", False):
+            return
+        region = self._ocr_capture_region()
+        if not region:
+            self._warn("请先框选识别区域")
+            return
+        trim = bool(self._auto_vars["ocr_trim"].get())
+        preserve = bool(self._auto_vars["ocr_preserve_lines"].get())
+        self._ocr_test_running = True
+        try:
+            self.ocr_test_button.configure(state="disabled", text="识别中…")
+        except Exception:
+            pass
+
+        def restore():
+            self._ocr_test_running = False
+            try:
+                if self.winfo_exists():
+                    self.ocr_test_button.configure(state="normal", text="识别测试")
+            except Exception:
+                pass
+
+        def work():
+            from core.ocr_capture import capture_region_text
+            return capture_region_text(tuple(region), trim=trim, preserve_lines=preserve)
+
+        def success(result):
+            restore()
+            text = result.text if result.text.strip() else "（未识别到文字）"
+            self._set_ocr_capture_result(
+                "耗时：%.1f ms\n语言：%s\n\n%s" % (
+                    result.elapsed_ms, result.language or "未知", text))
+
+        def error(exc, _trace=""):
+            restore()
+            self._set_ocr_capture_result("识别失败：%s" % exc)
+            self._warn("文字获取测试失败：%s" % exc)
+
+        def timeout():
+            restore()
+            self._set_ocr_capture_result("识别超时")
+            self._warn("文字获取测试超时，OCR 未在 65 秒内返回。")
+
+        BackgroundTask(self, work, success, error, timeout, timeout_ms=65000)
+
+    def _fit_ocr_capture_window(self):
+        if not hasattr(self, "scroll"):
+            return
+        try:
+            self.update_idletasks()
+            content_h = max(
+                int(self.scroll.inner.winfo_reqheight()),
+                int(self.scroll.canvas.bbox("all")[3]) if self.scroll.canvas.bbox("all") else 0)
+            current = max(1, int(self.winfo_height()))
+            visible = max(1, int(self.scroll.canvas.winfo_height()))
+            chrome = max(130, current - visible)
+            target = max(720, min(800, content_h + chrome + 20))
+            if abs(current - target) > 4:
+                self.geometry("760x%d" % target)
+                self.update_idletasks()
+            self.after(120, self.scroll._sync)
+        except Exception:
+            pass
 
     def _build_wait(self):
         row = self._row()
@@ -751,7 +1022,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         txt(timeout_row, "到达时间上限仍未命中时执行未命中动作", 9, theme.MUTED).pack(
             side="left", padx=(14, 0))
 
-        action_row = tk.Frame(self.body, bg=theme.BG, height=166,
+        action_row = tk.Frame(self.body, bg=theme.BG, height=196,
                               bd=0, highlightthickness=0)
         self.action_row = action_row
         action_row.pack(fill="x", padx=4, pady=(6, 4))
@@ -769,7 +1040,7 @@ class EventEditorDialog(ctk.CTkToplevel):
                          font=(theme.FONT, -max(10, theme.fs(10) + 4), "bold")).pack(
                 fill="x", padx=10, pady=(7, 0))
             widget = ActionList(
-                box_frame, actions, height=126, inline=True,
+                box_frame, actions, height=156, inline=True,
                 allow_icon_positions=allow_icon,
                 icon_preview_provider=self._action_icon_preview if allow_icon else None)
             widget.pack(fill="both", expand=True, padx=8, pady=(0, 18))
@@ -781,6 +1052,7 @@ class EventEditorDialog(ctk.CTkToplevel):
         self._refresh_monitor_policy_fields()
         self._refresh_monitor_match_source()
         self.after(160, self._fit_monitor_window)
+        self.after(260, self._fill_monitor_actions)
         self.after(150, self._refresh_monitor_thumb)
         self.after(180, self._refresh_tpl_thumb)
 
@@ -800,6 +1072,25 @@ class EventEditorDialog(ctk.CTkToplevel):
                 self.geometry("760x%d" % target)
                 self.update_idletasks()
             self.after(120, self.scroll._sync)
+            self.after(180, self._fill_monitor_actions)
+        except Exception:
+            pass
+
+    def _fill_monitor_actions(self):
+        """在不改变监控节点窗口大小的前提下，让动作卡片铺满底部空间。"""
+        if not hasattr(self, "action_row") or not hasattr(self, "scroll"):
+            return
+        try:
+            self.update_idletasks()
+            canvas_h = int(self.scroll.canvas.winfo_height())
+            if canvas_h <= 1:
+                return
+            top = int(self.action_row.winfo_y())
+            minimum = 176 if getattr(self, "monitor_match_source_var", None) is not None and self.monitor_match_source_var.get() == "文字匹配" else 196
+            available = max(minimum, canvas_h - top - 12)
+            self.action_row.configure(height=available)
+            self.update_idletasks()
+            self.scroll._sync()
         except Exception:
             pass
 
@@ -830,7 +1121,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             self.target_label.grid_remove()
             self.text_target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
             self.text_match_host.grid(row=3, column=1, sticky="ew", pady=(3, 0))
-            self.action_row.configure(height=146)
+            self.action_row.configure(height=176)
             self.match_params_label.configure(text="识别参数")
             self.threshold_label.pack_forget()
             self.threshold_entry.pack_forget()
@@ -840,7 +1131,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             self.text_match_host.grid_remove()
             self.text_target_label.grid_remove()
             self.icon_row.grid()
-            self.action_row.configure(height=166)
+            self.action_row.configure(height=196)
             self.target_label.grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(3, 0))
             self.target_label.configure(text="目标图标")
             self.match_params_label.configure(text="匹配参数")
@@ -849,6 +1140,7 @@ class EventEditorDialog(ctk.CTkToplevel):
             self.threshold_entry.pack(side="left", before=self.poll_label)
             self.multiscale_check.configure(state="normal")
             self.multiscale_check.pack(side="left", padx=(14, 0), before=self.match_test_button)
+        self.after(60, self._fit_monitor_window)
 
     def _refresh_text_match_controls(self):
         source = self.text_source_var.get()
@@ -1450,6 +1742,21 @@ class EventEditorDialog(ctk.CTkToplevel):
                 return None
             return [{"type": "event", "event_type": "EX", "action_type": "input",
                      "action": text, "delay": delay}]
+
+        if kind == KIND_OCR_CAPTURE:
+            region = self._ocr_capture_region()
+            if not region:
+                self._warn("请先框选识别区域")
+                return None
+            trim = bool(self._auto_vars.get("ocr_trim", tk.BooleanVar(value=True)).get())
+            preserve = bool(self._auto_vars.get("ocr_preserve_lines", tk.BooleanVar(value=True)).get())
+            empty_label = self.vars.get("empty_policy")
+            empty_value = empty_label.get() if empty_label is not None else "保持剪贴板不变"
+            return [{
+                "type": "ocr_capture", "delay": delay, "region": region,
+                "trim": trim, "preserve_lines": preserve,
+                "empty_policy": OCR_EMPTY_OPTIONS.get(empty_value, "keep"),
+            }]
 
         if kind == KIND_WAIT:
             ms = int(self._num("ms"))

@@ -13,7 +13,11 @@ class ActionList(ctk.CTkFrame):
     def __init__(self, master, actions=None, height=110, inline: bool = False,
                  allow_icon_positions: bool = True, icon_preview_provider=None):
         super().__init__(master, fg_color="transparent")
-        self.actions = [dict(a) for a in (actions or []) if isinstance(a, dict)]
+        if isinstance(actions, dict):
+            actions = [actions]
+        elif not isinstance(actions, (list, tuple)):
+            actions = []
+        self.actions = [dict(a) for a in actions if isinstance(a, dict)]
         self.inline = inline
         self.allow_icon_positions = bool(allow_icon_positions)
         self.icon_preview_provider = icon_preview_provider
@@ -25,17 +29,21 @@ class ActionList(ctk.CTkFrame):
         self._empty = None
         self.scroll = None
         self.box = None
+        # Reserve the add button before the list expands. Packing it first with
+        # side="bottom" keeps it visible after the first action creates the
+        # scroll area, which otherwise requests the full ActionList height.
+        self._add_button = ctk.CTkButton(
+            self, text="+ 添加动作", width=96, height=26,
+            fg_color=theme.ACCENT, text_color="#04121f",
+            font=(theme.FONT, theme.fs(9), "bold"), command=self._add)
+        self._add_button.pack(side="bottom", anchor="w", pady=(4, 0))
         self._list_host = ctk.CTkFrame(self, fg_color="transparent")
         self._list_host.pack(fill="both", expand=True)
-        ctk.CTkButton(self, text="+ 添加动作", width=96, height=26,
-                      fg_color=theme.ACCENT, text_color="#04121f",
-                      font=(theme.FONT, theme.fs(9), "bold"),
-                      command=self._add).pack(anchor="w", pady=(4, 0))
         self._refresh()
 
     def _ensure_scroll(self):
         if self._scroll is None:
-            self._scroll = AutoScrollFrame(self._list_host, height=self.height)
+            self._scroll = AutoScrollFrame(self._list_host, height=max(54, int(self.height) - 32))
             self.scroll = self._scroll
             self.box = self._scroll.inner
         self._scroll.pack(fill="both", expand=True)
@@ -71,6 +79,10 @@ class ActionList(ctk.CTkFrame):
                           hover_color=theme.DANGER, font=(theme.FONT, theme.fs(10)),
                           command=lambda idx=i: self._delete(idx)).pack(side="left")
         self.scroll.capture_wheel()
+        try:
+            self.scroll._sync()
+        except Exception:
+            pass
 
     def _drag_start(self, idx):
         self._drag_idx = idx

@@ -5,6 +5,7 @@ import datetime
 import copy
 import json
 import os
+import shutil
 import threading
 import time
 import tkinter as tk
@@ -18,9 +19,12 @@ from config import LOGS_DIR, SCRIPTS_DIR
 from . import theme
 from core.hotkeys import parse_hotkey
 from core.log import log
-from core.monitor_rules import group_to_event, normalize_monitor_group
+from core.clipboard import read_text as read_clipboard_text, write_text
+from core.monitor_rules import group_to_event, match_rule, normalize_monitor_group
 from core.script import ScriptDoc, describe_event, list_scripts, new_script_path
 from .event_editor import EventEditorDialog
+from .point_picker import PointPicker
+from .click_effect import ClickEffectManager
 from .widgets import (Card, Tooltip, bind_auto_tree_scrollbar,
                       bind_tree_cell_overflow, clear_tree_cell_data, entry,
                       insert_tree_row, label, native_label, refresh_tree_cell_text)
@@ -35,6 +39,10 @@ class RecordPageMixin:
         self.pages["record"] = outer
         self._editing = False
         self._draft: list[dict] | None = None
+        self._single_step_active = False
+        self._single_step_event_type = ""
+        self._single_step_status_message = ""
+        self._click_effect_manager = None
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(2, weight=1)
         loading = label(page, "正在加载录制回放页…", 10, theme.MUTED)
@@ -87,11 +95,13 @@ class RecordPageMixin:
                                              dropdown_fg_color=theme.CARD2, font=(theme.FONT, theme.fs(11)),
                                              command=self._on_script_selected)
         self.script_menu.pack(side="left")
-        self._btn(inner, "新建", self._new_script, width=64).pack(side="left", padx=(10, 0))
-        self._btn(inner, "保存", self._save_any, width=64, color=theme.ACCENT,
+        self._btn(inner, "新建脚本", self._new_script, width=76).pack(side="left", padx=(10, 0))
+        self._btn(inner, "保存脚本", self._save_any, width=76, color=theme.ACCENT,
                   text_color="#04121f").pack(side="left", padx=6)
-        self._btn(inner, "刷新", self._refresh_scripts, width=64).pack(side="left")
-        self._btn(inner, "目录", self._open_scripts_dir, width=64).pack(side="left", padx=6)
+        self.btn_script_edit = self._btn(inner, "编辑", self._show_script_edit_menu, width=56)
+        self.btn_script_edit.pack(side="left", padx=4)
+        self._btn(inner, "刷新", self._refresh_scripts, width=56).pack(side="left")
+        self._btn(inner, "目录", self._open_scripts_dir, width=56).pack(side="left", padx=4)
         self.event_count_label = label(inner, "0 个事件", 10)
         self.event_count_label.pack(side="right")
 
@@ -110,7 +120,12 @@ class RecordPageMixin:
         self.btn_record_stop = ctk.CTkButton(rec.body, text="停止录制", height=32,
                                              fg_color=theme.CARD2, hover_color=theme.LINE,
                                              font=(theme.FONT, theme.fs(11)), command=self._stop_record)
-        self.btn_record_stop.pack(fill="x", pady=(8, 10))
+        self.btn_record_stop.pack(fill="x", pady=(8, 6))
+        ctk.CTkButton(rec.body, text="坐标测量", height=30, fg_color=theme.CARD2,
+                      hover_color=theme.LINE, font=(theme.FONT, theme.fs(10)),
+                      command=self._measure_coordinate).pack(fill="x", pady=(0, 4))
+        self.coord_result_label = label(rec.body, "最近坐标：未采集", 9, theme.MUTED)
+        self.coord_result_label.pack(anchor="w", pady=(0, 6))
 
         self.traj_var = tk.BooleanVar(value=bool(self.cfg.get("record_trajectory", False)))
         ctk.CTkSwitch(rec.body, text="录制鼠标轨迹", variable=self.traj_var,
@@ -146,15 +161,23 @@ class RecordPageMixin:
         Tooltip(self.speed_menu, "回放速度倍率；自定义可输入任意倍率")
         native_label(head, "0 = 无限循环", 9).pack(side="left", padx=(10, 0))
 
-        pause_row = ctk.CTkFrame(play.body, fg_color="transparent")
-        pause_row.pack(fill="x", pady=(8, 0))
+        toggle_row = ctk.CTkFrame(play.body, fg_color="transparent")
+        toggle_row.pack(fill="x", pady=(8, 0))
+        self.click_effect_var = tk.BooleanVar(
+            value=bool(self.cfg.get("click_effect_playback", False)))
+        sw_click = ctk.CTkSwitch(
+            toggle_row, text="回放时显示点击动画",
+            variable=self.click_effect_var, font=(theme.FONT, theme.fs(10)),
+            progress_color=theme.ACCENT, command=self._toggle_click_effect)
+        sw_click.pack(side="left")
+        Tooltip(sw_click, "回放鼠标点击时在点击位置显示共享圆环动画")
         self.pause_rules_var = tk.BooleanVar(
             value=bool(self.cfg.get("pause_rules_on_play", True)))
         sw_pause = ctk.CTkSwitch(
-            pause_row, text="回放期间暂停后台常驻规则",
+            toggle_row, text="回放期间暂停后台常驻规则",
             variable=self.pause_rules_var, font=(theme.FONT, theme.fs(10)),
             progress_color=theme.ACCENT, command=self._toggle_pause_rules)
-        sw_pause.pack(anchor="w")
+        sw_pause.pack(side="left", padx=(14, 0))
         Tooltip(sw_pause, "开启后脚本回放期间暂停后台常驻规则，避免双触发")
 
         btns = ctk.CTkFrame(play.body, fg_color="transparent")
@@ -193,9 +216,18 @@ class RecordPageMixin:
         self._btn(self.edit_bar, "上移", self._move_up, width=56).pack(side="left")
         self._btn(self.edit_bar, "下移", self._move_down, width=56).pack(side="left", padx=5)
         self._btn(self.edit_bar, "恢复更改", self._revert_edit, width=80).pack(side="left")
+        self._btn(self.edit_bar, "单步测试", self._single_step_test, width=76,
+                  color=theme.PURPLE, text_color="white").pack(side="left", padx=4)
+        self.single_step_actual_var = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(self.edit_bar, text="实际执行", variable=self.single_step_actual_var,
+                      font=(theme.FONT, theme.fs(9)), progress_color=theme.ACCENT).pack(
+            side="left", padx=3)
         self._btn(self.edit_bar, "保存", self._save_edit, width=64, color=theme.OK,
                   text_color="#04121f").pack(side="left", padx=5)
         self._btn(self.edit_bar, "退出编辑", self._exit_edit, width=76).pack(side="left")
+        self.single_step_label = label(ev_card.body, "选择节点后可单步测试", 9,
+                                       theme.MUTED, anchor="w", wraplength=1050)
+        self.single_step_label.pack(fill="x", pady=(0, 4))
 
 
         tables = ctk.CTkFrame(ev_card.body, fg_color=theme.BG2, corner_radius=8)
@@ -344,6 +376,147 @@ class RecordPageMixin:
         self._rebuild_events()
         self.script_var.set("（未选择）")
         self._toast("已新建空白脚本，按 F8 开始录制", "info")
+
+    def _script_target_path(self, name: str) -> Path:
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("脚本名称不能为空")
+        if not name.lower().endswith(".json"):
+            name += ".json"
+        if name in (".json", "..json"):
+            raise ValueError("脚本名称无效")
+        if any(ch in name for ch in '<>:"/\\|?*') or name.endswith((".", " ")):
+            raise ValueError("脚本名称包含 Windows 非法字符")
+        root = SCRIPTS_DIR.resolve()
+        target = (SCRIPTS_DIR / name).resolve()
+        if target.parent != root:
+            raise ValueError("脚本必须保存在 scripts 目录内")
+        return target
+
+    def _manageable_script(self) -> Path | None:
+        if self.recording or self.player.running:
+            self._toast("录制或回放期间不能管理脚本文件", "warn")
+            return None
+        if getattr(self, "_editing", False):
+            self._toast("请先保存或退出编辑，再管理脚本文件", "warn")
+            return None
+        path = self.script_path
+        if not path or not Path(path).is_file():
+            self._toast("请先选择一个已保存的脚本", "warn")
+            return None
+        try:
+            path = Path(path).resolve()
+            path.relative_to(SCRIPTS_DIR.resolve())
+        except Exception:
+            self._toast("只能管理 scripts 目录内的脚本", "warn")
+            return None
+        return path
+
+    def _open_script_file(self, path: Path):
+        doc = ScriptDoc.load(path)
+        self.script_path = Path(path)
+        self.events = doc.events
+        self._refresh_scripts(select=self.script_path)
+        self._rebuild_events()
+        self.cfg.set("last_script", str(self.script_path))
+        self.cfg.save()
+
+    def _show_script_edit_menu(self):
+        menu = tk.Menu(self, tearoff=False)
+        menu.add_command(label="复制", command=self._copy_script)
+        menu.add_command(label="重命名", command=self._rename_script)
+        menu.add_command(label="删除", command=self._delete_script)
+        try:
+            x = self.btn_script_edit.winfo_rootx()
+            y = self.btn_script_edit.winfo_rooty() + self.btn_script_edit.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _copy_script(self):
+        src = self._manageable_script()
+        if src is None:
+            return
+        name = simpledialog.askstring("复制脚本", "新脚本名称：",
+                                      initialvalue=src.stem + "_副本", parent=self)
+        if name is None:
+            return
+        try:
+            dst = self._script_target_path(name)
+        except ValueError as exc:
+            self._toast(str(exc), "warn")
+            return
+        if dst.exists():
+            self._toast("目标脚本已存在：%s" % dst.name, "warn")
+            return
+        try:
+            shutil.copy2(src, dst)
+            self._open_script_file(dst)
+        except Exception as exc:
+            self._toast("复制脚本失败：%s" % exc, "error")
+            return
+        self._toast("已复制为 %s" % dst.name, "ok")
+
+    def _rename_script(self):
+        src = self._manageable_script()
+        if src is None:
+            return
+        name = simpledialog.askstring("重命名脚本", "新脚本名称：",
+                                      initialvalue=src.stem, parent=self)
+        if name is None:
+            return
+        try:
+            dst = self._script_target_path(name)
+        except ValueError as exc:
+            self._toast(str(exc), "warn")
+            return
+        if dst == src:
+            return
+        if dst.exists():
+            self._toast("目标脚本已存在：%s" % dst.name, "warn")
+            return
+        try:
+            src.rename(dst)
+            if self.script_path and Path(self.script_path).resolve() == src:
+                self.script_path = dst
+            self._refresh_scripts(select=dst)
+            self.cfg.set("last_script", str(dst))
+            self.cfg.save()
+        except Exception as exc:
+            self._toast("重命名脚本失败：%s" % exc, "error")
+            return
+        self._toast("已重命名为 %s；其他脚本中的旧名称引用不会自动修改" % dst.name, "ok")
+
+    def _delete_script(self):
+        src = self._manageable_script()
+        if src is None:
+            return
+        if not messagebox.askyesno(
+                "删除脚本",
+                "确定删除脚本「%s」？\n\n脚本会移动到 scripts/.trash，可从回收目录恢复。" % src.name,
+                parent=self):
+            return
+        trash = SCRIPTS_DIR / ".trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst = trash / ("%s_%s%s" % (src.stem, stamp, src.suffix))
+        try:
+            shutil.move(str(src), str(dst))
+            if self.script_path and Path(self.script_path).resolve() == src:
+                self.script_path = None
+                self.events = []
+                self._rebuild_events()
+            self._refresh_scripts()
+            self.script_var.set("（未选择）")
+            self.cfg.set("last_script", "")
+            self.cfg.save()
+        except Exception as exc:
+            self._toast("删除脚本失败：%s" % exc, "error")
+            return
+        self._toast("已移动到回收目录：%s" % dst.name, "ok")
 
     def _save_any(self) -> bool:
         if getattr(self, "_editing", False):
@@ -555,6 +728,287 @@ class RecordPageMixin:
         except Exception:
             return []
 
+    def _matching_mouse_up(self, events, idx):
+        ev = events[idx] if 0 <= idx < len(events) else None
+        if not isinstance(ev, dict) or str(ev.get("type", "")).lower() != "event":
+            return None
+        if str(ev.get("event_type", "")).upper() != "EM":
+            return None
+        at = str(ev.get("action_type", "")).lower().split()
+        if len(at) < 3 or at[2] != "down" or "wheel" in at:
+            return None
+        button = at[1]
+        if idx + 1 >= len(events):
+            return None
+        nxt = events[idx + 1]
+        if not isinstance(nxt, dict) or str(nxt.get("type", "")).lower() != "event":
+            return None
+        nat = str(nxt.get("action_type", "")).lower().split()
+        if (str(nxt.get("event_type", "")).upper() == "EM" and len(nat) >= 3
+                and nat[1] == button and nat[2] == "up"):
+            return idx + 1
+        return None
+
+    def _single_step_events(self, events, idx):
+        ev = events[idx]
+        typ = str(ev.get("type", "event")).lower()
+        if typ == "monitor_group":
+            return None, "monitor"
+        if typ == "ocr_capture":
+            return [copy.deepcopy(ev)], ""
+        if typ != "event":
+            return None, "该节点不支持直接单步测试"
+        et = str(ev.get("event_type", "")).upper()
+        at = str(ev.get("action_type", "")).lower()
+        if et == "EM" and at.endswith("down") and "wheel" not in at:
+            pair = self._matching_mouse_up(events, idx)
+            if pair is None:
+                return None, "鼠标按下事件缺少对应的抬起事件，不能实际执行"
+            return [copy.deepcopy(ev), copy.deepcopy(events[pair])], ""
+        if et == "EM" and at.endswith("up"):
+            return None, "请选择对应的鼠标按下事件"
+        if et == "EK" and at == "key down":
+            pair = self._matching_key_up(events, idx)
+            if pair is None:
+                return None, "键盘按下事件缺少对应的抬起事件，不能实际执行"
+            return [copy.deepcopy(ev), copy.deepcopy(events[pair])], ""
+        if et == "EK" and at == "key up":
+            return None, "请选择对应的键盘按下事件"
+        return [copy.deepcopy(ev)], ""
+
+    def _single_step_target(self, ev):
+        if str(ev.get("event_type", "")).upper() != "EM":
+            return None
+        action = ev.get("action")
+        if not isinstance(action, (list, tuple)) or len(action) < 2:
+            return None
+        try:
+            return int(float(action[0])), int(float(action[1]))
+        except Exception:
+            return None
+
+    def _queue_single_step_effect(self, x, y, button):
+        if self._single_step_active:
+            self.ui_queue.put(("click_effect", int(x), int(y), str(button), "single"))
+
+    def _queue_playback_effect(self, x, y, button):
+        if not self._single_step_active:
+            self.ui_queue.put(("click_effect", int(x), int(y), str(button), "playback"))
+
+    def _show_click_effect(self, x, y, button="left", mode="single"):
+        try:
+            if self._click_effect_manager is None:
+                self._click_effect_manager = ClickEffectManager(self)
+            if mode == "target":
+                self._click_effect_manager.show_target(x, y)
+            else:
+                self._click_effect_manager.show_click(
+                    x, y, button, show_label=(mode == "single"))
+        except Exception:
+            pass
+
+    def _reset_single_step(self):
+        self._single_step_active = False
+        self._single_step_event_type = ""
+        self._single_step_status_message = ""
+        try:
+            self.player.on_mouse_effect = None
+        except Exception:
+            pass
+
+    @staticmethod
+    def _compact_status_text(text, limit=100):
+        value = " / ".join(part.strip() for part in str(text or "").splitlines() if part.strip())
+        if not value:
+            return ""
+        return value if len(value) <= limit else value[:max(1, limit - 1)] + "…"
+
+    @staticmethod
+    def _single_step_hold_ms(test_events):
+        if len(test_events or []) < 2:
+            return 0
+        try:
+            up = test_events[1]
+            if str(up.get("action_type", "")).lower().endswith(" up"):
+                return max(0, int(float(up.get("delay", 0) or 0)))
+        except Exception:
+            pass
+        return 0
+
+    @staticmethod
+    def _single_step_result_message(ev, test_events):
+        typ = str(ev.get("type", "event")).lower()
+        if typ == "ocr_capture":
+            return ""
+        if typ != "event":
+            return ""
+        desc = describe_event(ev)
+        et = str(ev.get("event_type", "")).upper()
+        at = str(ev.get("action_type", "")).lower()
+        params = str(desc.get("params", "") or "")
+        hold = RecordPageMixin._single_step_hold_ms(test_events)
+        if et == "EM":
+            parts = at.split()
+            if "wheel" in parts:
+                return "鼠标滚轮 %s" % params
+            if "move" in parts:
+                return "鼠标移动 %s" % params
+            button = {"left": "左键", "right": "右键", "middle": "中键",
+                      "x1": "侧键1", "x2": "侧键2"}.get(
+                          parts[1] if len(parts) > 1 else "left", "左键")
+            if hold > 0:
+                return "鼠标长按 %s %s，按住 %dms" % (button, params, hold)
+            return "鼠标点击 %s %s" % (button, params)
+        if et == "EK":
+            key = params or "未知按键"
+            if hold > 100:
+                return "键盘长按 %s，按住 %dms" % (key, hold)
+            return "键盘按键 %s" % key
+        if et == "EX":
+            return "文本输入完成"
+        return ""
+
+    def _show_ocr_single_step_status(self):
+        data = dict(getattr(self.player, "last_ocr_capture", {}) or {})
+        error = str(data.get("error", "") or "")
+        ocr_text = str(data.get("ocr_text", "") or "")
+        policy = str(data.get("policy", "keep") or "keep").lower()
+        clipboard_text = data.get("clipboard_text")
+        if error:
+            result = "失败：%s" % error
+            level = "error"
+        elif data.get("copied"):
+            if policy == "clear":
+                result = "未识别到文字，已清空剪贴板"
+            else:
+                result = "已复制 %d 个字符" % len(ocr_text)
+            level = "ok"
+        elif policy == "stop":
+            result = "未识别到文字，脚本已停止"
+            level = "warn"
+        elif policy == "keep":
+            result = "未识别到文字，剪贴板保持不变"
+            level = "warn"
+        else:
+            result = "未复制"
+            level = "warn"
+        ocr_show = self._compact_status_text(ocr_text, 90) or "（未识别到文字）"
+        if clipboard_text is None:
+            clipboard_show = "（未读取）"
+        elif str(clipboard_text) == "":
+            clipboard_show = "（空）"
+        else:
+            clipboard_show = self._compact_status_text(clipboard_text, 120)
+        self._toast("文字获取单步完成｜复制结果：%s｜OCR：%s" % (result, ocr_show), level)
+        self._append_play_log("文字获取单步结果：%s\nOCR内容：\n%s\n剪贴板内容：\n%s" % (
+            result, ocr_text or "（未识别到文字）", clipboard_show))
+
+    def _single_step_test(self):
+        if self.recording:
+            self._toast("录制期间不能单步测试", "warn")
+            return
+        if self.player.running:
+            self._toast("回放或测试运行中，请先停止", "warn")
+            return
+        sel = self._selected()
+        if len(sel) != 1:
+            self._toast("请选择一个节点进行单步测试", "warn")
+            return
+        idx = sel[0]
+        events = self._current_events()
+        if not (0 <= idx < len(events)):
+            return
+        ev = events[idx]
+        if str(ev.get("type", "")).lower() == "monitor_group":
+            self._test_monitor_event(ev)
+            return
+        test_events, error = self._single_step_events(events, idx)
+        if error:
+            self._toast(error, "warn")
+            return
+        desc = describe_event(ev)
+        preview = "第 %04d 步 · %s · %s · %s" % (
+            idx + 1, desc.get("kind", ""), desc.get("action", ""), desc.get("params", ""))
+        try:
+            self.single_step_label.configure(text=preview, text_color=theme.TEXT)
+        except Exception:
+            pass
+        target = self._single_step_target(ev)
+        at = str(ev.get("action_type", "")).lower().split()
+        button = at[1] if len(at) > 1 else "left"
+        if not self.single_step_actual_var.get():
+            if target:
+                self._show_click_effect(target[0], target[1], button, "target")
+            if str(ev.get("type", "")).lower() == "ocr_capture":
+                self._toast("文字获取预览：开启「实际执行」后才会 OCR 并写入剪贴板", "warn")
+            else:
+                self._toast("单步预览：" + preview, "info")
+            return
+        self._single_step_active = True
+        self._single_step_event_type = str(ev.get("type", "")).lower()
+        self._single_step_status_message = self._single_step_result_message(ev, test_events)
+        self.player.last_ocr_capture = {}
+        self.player.on_mouse_effect = self._queue_single_step_effect
+        script_dir = self.script_path.parent if self.script_path else SCRIPTS_DIR
+        self.player.current_script = self.script_path
+        if not self.player.start(test_events, 1, 1.0, script_dir=script_dir):
+            self._reset_single_step()
+            self._toast("单步测试启动失败", "warn")
+            return
+        self._append_play_log("单步测试：" + preview)
+
+    def _test_monitor_event(self, ev):
+        from core.capture import make_source
+        group = normalize_monitor_group(copy.deepcopy(ev), scope="node")
+        region = group.get("region") or []
+        if len(region) < 4 or int(region[2]) <= 0 or int(region[3]) <= 0:
+            self._toast("监控区域无效，无法测试", "warn")
+            return
+        source = None
+        try:
+            source = make_source(group)
+            frame = source.grab(region)
+            clipboard = read_clipboard_text()
+            lines = []
+            any_hit = False
+            for rule in group.get("rules") or []:
+                if not rule.get("enabled", True):
+                    continue
+                res = match_rule(self.matcher, frame, region, rule, clipboard_text=clipboard)
+                text_rule = str(rule.get("match_source", "image")).lower() == "text"
+                threshold = 1.0 if text_rule else float(rule.get("threshold", 0.85) or 0.85)
+                hit = not res.error and float(res.score) >= threshold
+                any_hit = any_hit or hit
+                name = str(rule.get("name", "规则"))
+                if res.error:
+                    lines.append("%s：错误 %s" % (name, res.error))
+                    continue
+                extra = ""
+                if text_rule and res.ocr_text:
+                    extra = "  文字=%s" % res.ocr_text
+                lines.append("%s：%s  分数 %.3f / %.3f  位置 X=%d Y=%d%s" % (
+                    name, "命中" if hit else "未命中", res.score, threshold,
+                    res.x, res.y, extra))
+            if not lines:
+                lines.append("没有启用的规则")
+            text = "单步匹配结果：%s\n\n%s" % (
+                "命中" if any_hit else "未命中", "\n".join(lines))
+            try:
+                self.single_step_label.configure(
+                    text="监控单步测试：%s" % ("命中" if any_hit else "未命中"),
+                    text_color=theme.OK if any_hit else theme.WARN)
+            except Exception:
+                pass
+            messagebox.showinfo("监控单步测试", text, parent=self)
+        except Exception as exc:
+            messagebox.showwarning("监控单步测试", "匹配失败：%s" % exc, parent=self)
+        finally:
+            try:
+                if source is not None:
+                    source.close()
+            except Exception:
+                pass
+
     def _select_all(self, _e=None):
         try:
             self.event_tree.selection_set(self.event_tree.get_children())
@@ -590,9 +1044,9 @@ class RecordPageMixin:
             "本版本不会执行这些节点，请在事件列表中删除或重新创建监控步骤。",
             parent=self)
 
-    def _node_dialog(self, ev=None):
+    def _node_dialog(self, ev=None, key_pair=False):
         sdir = self.script_path.parent if self.script_path else SCRIPTS_DIR
-        dlg = EventEditorDialog(self, ev, script_dir=sdir)
+        dlg = EventEditorDialog(self, ev, script_dir=sdir, key_pair=key_pair)
         self.wait_window(dlg)
         return dlg.result
 
@@ -742,6 +1196,31 @@ class RecordPageMixin:
         except Exception:
             pass
 
+    def _key_event_signature(self, ev):
+        if not isinstance(ev, dict) or str(ev.get("type", "")).lower() != "event":
+            return None
+        if str(ev.get("event_type", "")).upper() != "EK":
+            return None
+        at = str(ev.get("action_type", "")).lower()
+        if at not in ("key down", "key up"):
+            return None
+        action = ev.get("action")
+        if not isinstance(action, (list, tuple)) or len(action) < 2:
+            return None
+        try:
+            return at, int(action[0]), bool(action[2]) if len(action) > 2 else False
+        except Exception:
+            return None
+
+    def _matching_key_up(self, events, idx):
+        down = self._key_event_signature(events[idx])
+        if not down or down[0] != "key down" or idx + 1 >= len(events):
+            return None
+        up = self._key_event_signature(events[idx + 1])
+        if up and up[0] == "key up" and down[1:] == up[1:]:
+            return idx + 1
+        return None
+
     def _edit_event(self):
         if not self._require_edit():
             return
@@ -787,10 +1266,20 @@ class RecordPageMixin:
             self._select_range(i, i + len(events) - 1)
             self._toast("监控步骤已更新（未保存）", "ok")
             return
-        events = self._node_dialog(ev)
-        if not events:
-            return
-        evs[i:i + 1] = events
+        pair_up = self._matching_key_up(evs, i)
+        if pair_up is not None:
+            edit_ev = copy.deepcopy(ev)
+            edit_ev["_key_pair"] = True
+            edit_ev["_key_hold_ms"] = float(evs[pair_up].get("delay", 0) or 0)
+            events = self._node_dialog(edit_ev, key_pair=True)
+            if not events:
+                return
+            evs[i:pair_up + 1] = events
+        else:
+            events = self._node_dialog(ev)
+            if not events:
+                return
+            evs[i:i + 1] = events
         self._rebuild_events()
         self._select_range(i, i + len(events) - 1)
         self._toast("节点已更新（未保存）", "ok")
@@ -909,6 +1398,21 @@ class RecordPageMixin:
         self._set_header("录制中", theme.DANGER)
         self._toast("录制已开始，按 F8 或点击按钮结束", "ok")
 
+    def _measure_coordinate(self):
+        if self.recording or self.player.running:
+            self._toast("录制或回放期间不能进行坐标测量", "warn")
+            return
+        PointPicker(self, on_pick=self._coordinate_picked)
+
+    def _coordinate_picked(self, x, y):
+        text = "%d,%d" % (int(x), int(y))
+        copied = write_text(text)
+        try:
+            self.coord_result_label.configure(text="最近坐标：X=%d  Y=%d" % (int(x), int(y)))
+        except Exception:
+            pass
+        self._toast("坐标 X=%d Y=%d%s" % (int(x), int(y), "，已复制" if copied else ""), "ok")
+
     def _stop_record(self):
         if not self.recording:
             return
@@ -947,6 +1451,13 @@ class RecordPageMixin:
         except Exception:
             return 1.0
 
+    def _toggle_click_effect(self):
+        enabled = bool(self.click_effect_var.get())
+        self.cfg.set("click_effect_playback", enabled)
+        self.cfg.save()
+        if self.player.running and not self._single_step_active:
+            self.player.on_mouse_effect = self._queue_playback_effect if enabled else None
+
     def _toggle_pause_rules(self):
         self.cfg.set("pause_rules_on_play", bool(self.pause_rules_var.get()))
         self.cfg.save()
@@ -970,6 +1481,8 @@ class RecordPageMixin:
         self.cfg.save()
         script_dir = self.script_path.parent if self.script_path else SCRIPTS_DIR
         self.player.current_script = self.script_path
+        self.player.on_mouse_effect = (
+            self._queue_playback_effect if self.click_effect_var.get() else None)
         if self.player.start(self.events, loops, speed, script_dir=script_dir):
             self._sync_rule_engine_pause()
             self._refresh_hotkey_button_text()
@@ -1095,11 +1608,17 @@ class RecordPageMixin:
             pass
 
     def _apply_player_done(self, reason: str):
+        single_step = bool(getattr(self, "_single_step_active", False))
+        single_type = str(getattr(self, "_single_step_event_type", "") or "")
+        single_status = str(getattr(self, "_single_step_status_message", "") or "")
+        self._reset_single_step()
         self._sync_rule_engine_pause()
         self.player.current_script = self.script_path
         self._refresh_hotkey_button_text()
         self._set_header("空闲", theme.OK)
-        if reason == "finished":
+        if single_step and reason == "finished":
+            self._append_play_log("单步测试完成")
+        elif reason == "finished":
             self._append_play_log("回放完成")
         elif reason == "stopped":
             self._append_play_log("已停止")
@@ -1108,6 +1627,14 @@ class RecordPageMixin:
             self._append_play_log("监控错误：监控步骤已停止，详见日志")
         else:
             self._append_play_log("回放异常，详见日志")
+        if single_step:
+            if single_type == "ocr_capture":
+                self._show_ocr_single_step_status()
+            elif single_status:
+                level = "ok" if reason == "finished" else "warn"
+                suffix = "" if reason == "finished" else "（已停止）"
+                self._toast("单步完成｜%s%s" % (single_status, suffix), level)
+                self._append_play_log("单步结果：%s%s" % (single_status, suffix))
 
     def _refresh_hotkey_button_text(self):
         try:

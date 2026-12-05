@@ -4,10 +4,12 @@
 """
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from build_utils import (clean_runtime_dirs, copy_bundle_models, prune_bundle,
+                         pyinstaller_exclude_args)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -23,10 +25,11 @@ def main() -> int:
         "--collect-all", "cv2",
         "--collect-all", "numpy",
         "--collect-all", "windows_capture",
-        "--collect-all", "rapidocr",
-        "--collect-all", "onnxruntime",
+        "--collect-data", "rapidocr",
+        *pyinstaller_exclude_args(),
         "--hidden-import", "pynput.keyboard._win32",
         "--hidden-import", "pynput.mouse._win32",
+        "--hidden-import", "core.ocr_capture",
         "--hidden-import", "PIL._tkinter_finder",
         "--hidden-import", "pystray._win32",
         str(ROOT / "main.py"),
@@ -35,16 +38,11 @@ def main() -> int:
     rc = subprocess.call(args, cwd=str(ROOT))
     if rc == 0:
         app_dir = ROOT / "dist" / "WizFlow"
-        model_src = ROOT / "ocr_models"
-        model_dst = app_dir / "ocr_models"
-        if model_src.is_dir():
-            def ignore_optional_models(_directory, names):
-                return {
-                    name for name in names
-                    if name == "PP-OCRv6_rec_medium.onnx" or name.endswith(".part")
-                }
-            shutil.copytree(model_src, model_dst, dirs_exist_ok=True,
-                            ignore=ignore_optional_models)
+        copy_bundle_models(ROOT / "ocr_models", app_dir / "ocr_models")
+        summary = prune_bundle(app_dir)
+        clean_runtime_dirs(app_dir)
+        print("PRUNED %d items, %.2f MB" % (
+            summary["removed_count"], summary["removed_bytes"] / 1024 / 1024))
         runnable = app_dir / "WizFlow.exe"
         # 中间产物 exe 没有 _internal，双击会报 python313.dll 找不到，构建后删掉避免误启动
         intermediate = ROOT / "build" / "WizFlow" / "WizFlow.exe"
@@ -61,4 +59,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

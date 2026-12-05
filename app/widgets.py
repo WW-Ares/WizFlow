@@ -11,6 +11,19 @@ from core.keygrab import MOD_VKS, KeyGrabber
 from . import theme
 
 
+def bind_combobox_open(combo) -> None:
+    """Make a readonly ttk.Combobox open when its text area is clicked."""
+    def open_dropdown(_event=None):
+        try:
+            combo.focus_set()
+            combo.tk.call("ttk::combobox::Post", str(combo))
+        except Exception:
+            pass
+        return "break"
+
+    combo.bind("<Button-1>", open_dropdown, add="+")
+
+
 def center_window(win) -> None:
     """把 Toplevel 居中到父窗口所在显示器（保持当前尺寸）。"""
     try:

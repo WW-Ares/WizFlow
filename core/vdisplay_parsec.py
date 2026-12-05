@@ -512,7 +512,17 @@ class VirtualDisplay:
             if active_count() > 0:
                 return ""
             time.sleep(0.05)
-        return "" if active_count() > 0 else (self.last_error or "虚拟屏未激活")
+        if active_count() > 0:
+            return ""
+        error = self.last_error or "虚拟屏未激活"
+        try:
+            self.ensure_off(wait_ms=800)
+        except Exception:
+            pass
+        with self._lock:
+            self.enabled = False
+            self.last_error = error
+        return error
 
     def ensure_off(self, wait_ms: int = 2000) -> None:
         with self._lock:

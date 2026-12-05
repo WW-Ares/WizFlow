@@ -96,6 +96,62 @@ def _ancestor_window_chain(widget):
     return root, windows
 
 
+def _program_window_chain(widget):
+    """Return the app root and every program Toplevel, including HUD/dialogs."""
+    root, windows = _ancestor_window_chain(widget)
+    if root is not None:
+        for child in root.winfo_children():
+            if isinstance(child, tk.Toplevel) and child not in windows:
+                windows.append(child)
+    return root, windows
+
+
+def _hide_window_chain_alpha(root, windows):
+    """Hide the full program window chain without withdraw/deiconify."""
+    states = []
+    for win in ([root] if root is not None else []) + list(windows):
+        if win is None:
+            continue
+        try:
+            if not win.winfo_exists():
+                continue
+            try:
+                alpha = float(win.attributes("-alpha"))
+            except Exception:
+                alpha = 1.0
+            win.attributes("-alpha", 0.0)
+            states.append((win, alpha, False))
+        except Exception:
+            try:
+                win.withdraw()
+                states.append((win, 1.0, True))
+            except Exception:
+                pass
+    return states
+
+
+def _restore_window_chain_alpha(states, focus=None):
+    for win, alpha, was_withdrawn in states:
+        try:
+            if not win.winfo_exists():
+                continue
+            win.attributes("-alpha", alpha)
+            if was_withdrawn:
+                win.deiconify()
+            win.lift()
+            win.update_idletasks()
+        except Exception:
+            pass
+    try:
+        if focus is not None and focus.winfo_exists():
+            focus.focus_force()
+            focus.grab_set()
+            focus.update_idletasks()
+            focus.update()
+    except Exception:
+        pass
+
+
 def _withdraw_window_chain(root, windows):
     for win in windows:
         try:
@@ -124,12 +180,15 @@ def _restore_window_chain(root, windows, root_state="normal", focus=None):
             if win.winfo_exists():
                 win.deiconify()
                 win.lift()
+                win.update_idletasks()
         except Exception:
             pass
     try:
         if focus is not None and focus.winfo_exists():
             focus.focus_force()
             focus.grab_set()
+            focus.update_idletasks()
+            focus.update()
     except Exception:
         pass
 
@@ -387,7 +446,7 @@ class ActionDialog(ctk.CTkToplevel):
                           fg_color=theme.ACCENT, text_color="#04121f",
                           font=(theme.FONT, theme.fs(10)),
                           command=self._capture_key).pack(side="left")
-            self._field("hold_ms", "按住时长(ms)", a.get("hold_ms", 40), 80)
+            self._field("hold_ms", "长按时长(ms)", a.get("hold_ms", 40), 80)
         elif t == "script":
             if self.inline:
                 self._combo("op", "操作", ["运行", "停止"],
@@ -781,27 +840,28 @@ class ActionDialog(ctk.CTkToplevel):
         return w or self.master
 
     def _pick_with_minimize(self, on_pick):
-        root, tops = _ancestor_window_chain(self)
-        root_state = "normal"
-        try:
-            if root is not None:
-                root.update_idletasks()
-                root_state = str(root.state())
-        except Exception:
-            pass
-        _withdraw_window_chain(root, tops)
+        """Hide the full program window chain, then show the screen picker."""
+        root, windows = _program_window_chain(self)
+        states = _hide_window_chain_alpha(root, windows)
 
         def restore():
-            _restore_window_chain(root, tops, root_state, focus=self)
+            _restore_window_chain_alpha(states, focus=self)
+            try:
+                if hasattr(self, "form_scroll"):
+                    self.form_scroll._sync()
+                self.update_idletasks()
+                self.update()
+            except Exception:
+                pass
 
         def picked(x, y):
             on_pick(x, y)
-            self.after(120, restore)
+            self.after(80, restore)
 
         def cancelled():
-            self.after(120, restore)
+            self.after(80, restore)
 
-        self.after(150, lambda: PointPicker(self, on_pick=picked, on_cancel=cancelled))
+        self.after(100, lambda: PointPicker(self, on_pick=picked, on_cancel=cancelled))
 
     def _pick_point(self):
         self._pick_with_minimize(self._on_point)
@@ -887,7 +947,8 @@ class RuleDialog(CleanToplevel):
         self._drag_motion_id = None
         self._drag_release_id = None
         self.title("编辑监控规则")
-        self.geometry("1000x920")
+        self.geometry("1000x820")
+        self.minsize(900, 560)
         self.resizable(False, False)
         self.configure(fg_color=theme.BG)
         self.transient(master)
@@ -897,8 +958,20 @@ class RuleDialog(CleanToplevel):
         self.after(100, self._center)
 
     def _build(self):
+        # Keep the action bar outside the scrolling form so 保存规则 can never be clipped.
+        self.bottom_bar = ctk.CTkFrame(self, fg_color="transparent")
+        self.bottom_bar.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
+        self.save_button = ctk.CTkButton(
+            self.bottom_bar, text="保存规则", height=38, fg_color=theme.OK,
+            text_color="#04121f", font=(theme.FONT, theme.fs(11)), command=self._save)
+        self.save_button.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            self.bottom_bar, text="取消", width=90, height=38, fg_color=theme.CARD2,
+            hover_color=theme.LINE, font=(theme.FONT, theme.fs(11)),
+            command=self.destroy).pack(side="left", padx=(8, 0))
+
         self.scroll = ctk.CTkFrame(self, fg_color="transparent")
-        self.scroll.pack(fill="x", padx=0, pady=(10, 0))
+        self.scroll.pack(fill="both", expand=True, padx=0, pady=(10, 0))
         top = ctk.CTkFrame(self.scroll, fg_color=theme.CARD, corner_radius=12)
         top.pack(fill="x", padx=16, pady=(0, 8))
         grid = ctk.CTkFrame(top, fg_color="transparent")
@@ -1126,7 +1199,8 @@ class RuleDialog(CleanToplevel):
         self._refresh_match_source()
 
         acts_row = ctk.CTkFrame(self.scroll, fg_color="transparent")
-        acts_row.pack(fill="x", padx=16, pady=(0, 8))
+        acts_row.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        acts_row.grid_rowconfigure(0, weight=1)
         acts_row.grid_columnconfigure(0, weight=1, uniform="acts")
         acts_row.grid_columnconfigure(1, weight=1, uniform="acts")
 
@@ -1142,7 +1216,10 @@ class RuleDialog(CleanToplevel):
         e_fires = entry(bar, width=44, textvariable=self.fires_var)
         e_fires.pack(side="left")
         Tooltip(e_fires, "每次出现执行动作的次数：0=不限，1=一次，N=最多N次；不会决定脚本节点是否结束")
-        self.actions_scroll = AutoScrollFrame(act_card.body, height=240)
+        self.actions_host = tk.Frame(act_card.body, bg=theme.CARD, height=220, bd=0, highlightthickness=0)
+        self.actions_host.pack(fill="x")
+        self.actions_host.pack_propagate(False)
+        self.actions_scroll = AutoScrollFrame(self.actions_host, height=220)
         self.actions_scroll.pack(fill="both", expand=True)
         self._refresh_actions()
 
@@ -1158,18 +1235,14 @@ class RuleDialog(CleanToplevel):
         e_mfires = entry(mbar, width=44, textvariable=self.miss_fires_var)
         e_mfires.pack(side="left")
         Tooltip(e_mfires, "每次消失执行次数：0=不限制，1=一次，N=最多N次")
-        self.miss_scroll = AutoScrollFrame(miss_card.body, height=240)
+        self.miss_host = tk.Frame(miss_card.body, bg=theme.CARD, height=220, bd=0, highlightthickness=0)
+        self.miss_host.pack(fill="x")
+        self.miss_host.pack_propagate(False)
+        self.miss_scroll = AutoScrollFrame(self.miss_host, height=220)
         self.miss_scroll.pack(fill="both", expand=True)
         self._refresh_miss_actions()
 
-        bottom = ctk.CTkFrame(self, fg_color="transparent")
-        bottom.pack(fill="x", padx=16, pady=(0, 12))
-        ctk.CTkButton(bottom, text="保存规则", height=38, fg_color=theme.OK,
-                      text_color="#04121f", font=(theme.FONT, theme.fs(11)),
-                      command=self._save).pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(bottom, text="取消", width=90, height=38, fg_color=theme.CARD2,
-                      hover_color=theme.LINE, font=(theme.FONT, theme.fs(11)),
-                      command=self.destroy).pack(side="left", padx=(8, 0))
+        self.after(80, self._fit_height)
 
         if self.scope == "node":
             try:
@@ -1584,6 +1657,10 @@ class RuleDialog(CleanToplevel):
                       font=(theme.FONT, theme.fs(9)),
                           command=lambda idx=i: self._delete_miss_action(idx)).pack(side="left")
         self.miss_scroll.capture_wheel()
+        try:
+            self.miss_scroll._sync()
+        except Exception:
+            pass
 
     def _add_miss_action(self):
         ActionDialog(self, {"type": "click"}, on_save=self._append_miss_action,
@@ -1726,25 +1803,12 @@ class RuleDialog(CleanToplevel):
         center_window(self)
 
     def _fit_height(self):
-        """按内容实际高度收缩窗口，保证固定尺寸下刚好显示全部内容。"""
-        if getattr(self, "match_source_var", None) is not None and self.match_source_var.get() == "文字匹配":
-            self.geometry("1000x920")
-            return
+        """固定规则编辑窗口高度，图像/文字两种模式保持一致。"""
         try:
+            self.geometry("1000x820")
             self.update_idletasks()
-            bottoms = [c for c in self.winfo_children() if c is not self.scroll]
-            if not bottoms:
-                return
-            b = bottoms[0]
-            need = b.winfo_y() + b.winfo_height() + 10
-            cur = self.winfo_height()
-            if abs(cur - need) <= 6:
-                return
-            ratio = cur / max(1, int(getattr(self, "_current_height", 0) or cur))
-            self.geometry("1000x%d" % max(600, int(round(need / ratio))))
         except Exception:
             pass
-
 
 class LinkDialog(ctk.CTkToplevel):
     def __init__(self, master, link=None, rules=None, on_save=None):

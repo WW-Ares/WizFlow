@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from config import ROOT
+from .clipboard import read_text, write_text
 from .hotkeys import parse_hotkey
 from .log import log
 from .monitor_rules import MonitorEngine
@@ -27,12 +28,15 @@ class Player:
                  on_status: Callable[[str, float | None], None],
                  on_finished: Callable[[str], None],
                  on_trace: Callable[[dict], None] | None = None,
-                 on_alert: Callable[[str, str], None] | None = None) -> None:
+                 on_alert: Callable[[str, str], None] | None = None,
+                 on_mouse_effect: Callable[[int, int, str], None] | None = None) -> None:
         self.matcher = matcher
         self.on_status = on_status
         self.on_finished = on_finished
         self.on_trace = on_trace or (lambda _trace: None)
         self.on_alert = on_alert or (lambda _level, _text: None)
+        self.on_mouse_effect = on_mouse_effect
+        self.last_ocr_capture: dict = {}
         self._monitor_error_reason = ""
         self._monitor_error_notified: set[str] = set()
         self._thread: threading.Thread | None = None
@@ -93,6 +97,7 @@ class Player:
         with self._lock:
             if self.running:
                 return False
+            self.last_ocr_capture = {}
             self._stop.clear()
             self._paused.clear()
             self._pause_reasons.clear()
@@ -245,6 +250,9 @@ class Player:
                     ms = max(0.0, float(ev.get("ms", 0) or 0))
                     if ms and not self._wait(ms):
                         return False
+                elif typ == "ocr_capture":
+                    if not self._exec_ocr_capture(ev):
+                        return False
                 elif typ == "script":
                     sp = self._resolve_path(str(ev.get("path", "") or ""))
                     if sp is None:
@@ -273,6 +281,13 @@ class Player:
                 if et == "EM":
                     pos = normalize_action(action, anchor, bool(ev.get("anchor")))
                     self._mouse(at, pos)
+                    if pos and self.on_mouse_effect:
+                        parts = at.split()
+                        if len(parts) > 2 and parts[2] == "down":
+                            try:
+                                self.on_mouse_effect(int(pos[0]), int(pos[1]), parts[1])
+                            except Exception:
+                                pass
                 elif et == "EK":
                     self._key(at, action)
                 elif et == "EX":
@@ -344,6 +359,96 @@ class Player:
             key_up(0x11)
         except Exception as exc:
             log("文本输入失败: %s" % exc, "WARN")
+
+    def _exec_ocr_capture(self, ev: dict) -> bool:
+        """识别节点区域文字并按空结果策略写入剪贴板。"""
+        self.last_ocr_capture = {
+            "region": list(ev.get("region") or []),
+            "policy": str(ev.get("empty_policy", "keep") or "keep").lower(),
+            "ocr_text": "", "raw_text": "", "copied": False,
+            "clipboard_text": None, "error": "",
+        }
+        if self.dry_run:
+            self.on_status("文字获取：预演模式已跳过", self._progress)
+            return True
+        from .ocr_capture import capture_region_text
+        region = ev.get("region") or []
+        try:
+            x, y, w, h = [int(v) for v in region[:4]]
+            if w <= 0 or h <= 0:
+                raise ValueError("识别区域宽和高必须大于 0")
+            result = capture_region_text(
+                (x, y, w, h), trim=bool(ev.get("trim", True)),
+                preserve_lines=bool(ev.get("preserve_lines", True)))
+            self.last_ocr_capture.update({
+                "ocr_text": result.text, "raw_text": result.raw_text,
+                "elapsed_ms": result.elapsed_ms, "language": result.language,
+            })
+        except Exception as exc:
+            message = "文字获取失败：%s" % exc
+            self.last_ocr_capture["error"] = message
+            log(message, "ERROR")
+            self.on_status(message, self._progress)
+            try:
+                self.on_alert("error", message)
+            except Exception:
+                pass
+            return False
+
+        text = result.text
+        if not text.strip():
+            policy = str(ev.get("empty_policy", "keep") or "keep").lower()
+            if policy not in ("keep", "clear", "stop"):
+                policy = "keep"
+            self.last_ocr_capture["policy"] = policy
+            self.last_ocr_capture["clipboard_text"] = read_text()
+            if policy == "keep":
+                self.on_status("文字获取：未识别到文字，剪贴板保持不变", self._progress)
+                self._emit_trace("running", "文字获取：未识别到文字，剪贴板保持不变")
+                return True
+            if policy == "clear":
+                if write_text("", retries=5, retry_delay=0.03):
+                    self.last_ocr_capture.update(copied=True, clipboard_text="")
+                    self.on_status("文字获取：未识别到文字，已清空剪贴板", self._progress)
+                    self._emit_trace("running", "文字获取：未识别到文字，已清空剪贴板")
+                    return True
+                message = "文字获取失败：无法清空剪贴板"
+                self.last_ocr_capture["error"] = message
+                log(message, "ERROR")
+                self.on_status(message, self._progress)
+                try:
+                    self.on_alert("error", message)
+                except Exception:
+                    pass
+                return False
+            message = "文字获取：未识别到文字，脚本已停止"
+            self.last_ocr_capture["error"] = message
+            log(message, "WARN")
+            self.on_status(message, self._progress)
+            try:
+                self.on_alert("warn", message)
+            except Exception:
+                pass
+            return False
+
+        if not write_text(text, retries=5, retry_delay=0.03):
+            message = "文字获取失败：剪贴板被占用或无法写入"
+            self.last_ocr_capture["error"] = message
+            log(message, "ERROR")
+            self.on_status(message, self._progress)
+            try:
+                self.on_alert("error", message)
+            except Exception:
+                pass
+            return False
+        self.last_ocr_capture.update({
+            "copied": True, "clipboard_text": text, "policy": "copy",
+        })
+        self.on_status("文字获取：已复制 %d 个字符" % len(text), self._progress)
+        self._emit_trace("running", "文字获取：已复制 %d 个字符" % len(text))
+        log("文字获取完成 chars=%d elapsed=%.1fms region=%s" % (
+            len(text), result.elapsed_ms, [x, y, w, h]))
+        return True
 
     # ------------------------------------------------------------ monitor
 

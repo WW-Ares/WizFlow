@@ -886,7 +886,7 @@ class SettingsPageMixin:
             return
         if err:
             self.parsec_status.configure(text="状态：失败：%s" % err, text_color=theme.WARN)
-            if kind == "install":
+            if kind in ("install", "on"):
                 self.parsec_var.set(False)
                 self.cfg.set("vdisplay_parsec", False)
                 self.cfg.save()
@@ -931,7 +931,8 @@ class SettingsPageMixin:
             text = "状态：虚拟屏运行中 · 当前 %d 块 · 心跳 50ms" % st.get("active", 0)
             color = theme.OK
         elif st.get("enabled"):
-            text = "状态：已启用，虚拟屏尚未激活（请检查设备管理器）"
+            detail = str(st.get("error", "") or "请检查设备管理器")
+            text = "状态：虚拟屏未激活（%s）" % detail
             color = theme.WARN
         elif st.get("installed"):
             text = "状态：驱动已安装 · 未启用"

@@ -6,6 +6,9 @@
   {"type":"event","event_type":"EM","delay":120,"action_type":"mouse left down","action":[x,y]}
   {"type":"event","event_type":"EK","delay":80,"action_type":"key down","action":[vk,"a",0]}
   {"type":"event","event_type":"EX","delay":100,"action_type":"input","action":"text"}
+文字获取：
+  {"type":"ocr_capture","delay":0,"region":[x,y,w,h],"trim":true,
+   "preserve_lines":true,"empty_policy":"keep"}
 监控：
   {"type":"monitor","name":"...","region":[x,y,w,h],"template":"icons/x.png",
    "threshold":0.85,"poll_ms":150,"timeout_ms":8000,"multiscale":false,
@@ -259,6 +262,18 @@ def describe_event(ev: dict) -> dict:
             summary = "%d 条规则" % len(ev.get("rules") or [])
         out.update(kind="监控步骤", action=str(ev.get("name", "监控组")),
                    params=summary)
+        return out
+    if typ == "ocr_capture":
+        region = ev.get("region") or []
+        try:
+            x, y, w, h = [int(v) for v in region[:4]]
+            area = "X=%d  Y=%d  宽=%d  高=%d" % (x, y, w, h)
+        except Exception:
+            area = "未设置识别区域"
+        policy = {"keep": "保持剪贴板", "clear": "清空剪贴板", "stop": "停止脚本"}.get(
+            str(ev.get("empty_policy", "keep") or "keep").lower(), "保持剪贴板")
+        out.update(kind="文字获取", action="识别区域文字",
+                   params="%s · 空结果%s" % (area, policy))
         return out
     if typ == "wait":
         out.update(kind="等待", action="等待", params="%d 毫秒" % int(ev.get("ms", 0) or 0))

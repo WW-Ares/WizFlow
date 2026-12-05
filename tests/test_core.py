@@ -1913,6 +1913,76 @@ def test_event_mouse_click_sequences():
     return "event click single/double/triple/long sequences ok"
 
 
+def test_keyboard_long_press_sequence():
+    from app.event_editor import build_key_events
+    events = build_key_events("space", "长按", 1200, 5)
+    assert events and len(events) == 2
+    assert events[0]["action_type"] == "key down"
+    assert events[1]["action_type"] == "key up"
+    assert events[0]["delay"] == 5
+    assert events[1]["delay"] == 1200
+    return "keyboard long-press sequence ok"
+
+
+def test_player_mouse_effect_callback():
+    hits = []
+    p = Player(TemplateMatcher(), lambda *_args: None, lambda *_args: None,
+               on_mouse_effect=lambda x, y, b: hits.append((x, y, b)))
+    p.dry_run = True
+    events = [
+        {"type": "event", "event_type": "EM", "action_type": "mouse left down",
+         "action": [10, 20], "delay": 0},
+        {"type": "event", "event_type": "EM", "action_type": "mouse left up",
+         "action": [10, 20], "delay": 0},
+    ]
+    assert p.start(events, 1, 1.0)
+    deadline = time.time() + 3
+    while p.running and time.time() < deadline:
+        time.sleep(0.01)
+    assert hits == [(10, 20, "left")], hits
+    return "player mouse effect callback ok"
+
+
+def test_multiple_monitor_actions_preserved():
+    from core.monitor_rules import normalize_rule
+    actions = [
+        {"type": "click", "button": "left", "clicks": 1, "position": "center"},
+        {"type": "key", "keys": "space", "hold_ms": 1000},
+        {"type": "text", "text_mode": "static", "text": "ok"},
+    ]
+    rule = normalize_rule({"actions": actions, "miss_actions": actions})
+    assert len(rule["actions"]) == 3
+    assert len(rule["miss_actions"]) == 3
+    assert rule["actions"][1]["hold_ms"] == 1000
+    return "multiple hit/miss actions preserved ok"
+
+
+def test_vdisplay_failure_clears_enabled():
+    from unittest.mock import patch
+    from core import vdisplay_parsec as vp
+
+    obj = vp.VirtualDisplay()
+    with patch.object(obj, "_heartbeat_loop", lambda: None),             patch.object(obj, "_add_locked", return_value=""),             patch.object(obj, "ensure_off") as stopped,             patch.object(vp, "active_count", return_value=0):
+        error = obj.ensure_on(wait_ms=1)
+    assert error
+    assert obj.enabled is False
+    assert stopped.called
+    return "virtual display failure clears enabled state ok"
+
+
+def test_script_name_validation():
+    from app.page_record import RecordPageMixin
+    target = RecordPageMixin._script_target_path(None, "demo")
+    assert target.name == "demo.json"
+    for bad in ("../demo", "a/b", "bad:name"):
+        try:
+            RecordPageMixin._script_target_path(None, bad)
+            raise AssertionError("invalid script name accepted: %s" % bad)
+        except ValueError:
+            pass
+    return "script name validation ok"
+
+
 def test_rule_priority_1_to_10_migration():
     from core.monitor_rules import normalize_priority, normalize_rule
     assert normalize_priority(1) == 1
@@ -1995,6 +2065,143 @@ def test_rule_note_preserved():
     return "rule note roundtrip ok"
 
 
+def test_ocr_capture_text_processing():
+    from core.ocr_capture import normalize_ocr_text
+    assert normalize_ocr_text("  A\nB  ", True, True) == "A\nB"
+    assert normalize_ocr_text("  A \n B  ", False, False) == "A B"
+    assert normalize_ocr_text("\nA\n\nB\n", True, True) == "A\n\nB"
+    return "ocr_capture trim and line handling ok"
+
+
+def test_ocr_capture_player_policies():
+    from unittest.mock import patch
+    from core.ocr_capture import OcrCaptureResult
+    from core.player import Player
+    from core.screen import TemplateMatcher
+
+    statuses = []
+    alerts = []
+    player = Player(TemplateMatcher(), lambda text, progress: statuses.append(text),
+                    lambda _reason: None, on_alert=lambda level, text: alerts.append((level, text)))
+    event = {"type": "ocr_capture", "region": [1, 2, 30, 40],
+             "trim": True, "preserve_lines": True, "empty_policy": "keep"}
+    with patch("core.ocr_capture.capture_region_text",
+               return_value=OcrCaptureResult("第一行\\n第二行", "第一行\\n第二行", 12.0, "zh")),          patch("core.player.write_text", return_value=True) as write:
+        assert player._exec_ocr_capture(event) is True
+    write.assert_called_once_with("第一行\\n第二行", retries=5, retry_delay=0.03)
+    assert player.last_ocr_capture["copied"] is True
+    assert player.last_ocr_capture["ocr_text"] == "第一行\\n第二行"
+
+    empty = dict(event, empty_policy="keep")
+    with patch("core.ocr_capture.capture_region_text",
+               return_value=OcrCaptureResult("", "", 8.0, "zh")),          patch("core.player.write_text", return_value=True) as write,          patch("core.player.read_text", return_value="旧剪贴板"):
+        assert player._exec_ocr_capture(empty) is True
+    write.assert_not_called()
+    assert player.last_ocr_capture["clipboard_text"] == "旧剪贴板"
+    assert player.last_ocr_capture["copied"] is False
+
+    clear = dict(event, empty_policy="clear")
+    with patch("core.ocr_capture.capture_region_text",
+               return_value=OcrCaptureResult("", "", 8.0, "zh")),          patch("core.player.write_text", return_value=True) as write:
+        assert player._exec_ocr_capture(clear) is True
+    write.assert_called_once_with("", retries=5, retry_delay=0.03)
+    assert player.last_ocr_capture["copied"] is True
+    assert player.last_ocr_capture["clipboard_text"] == ""
+
+    stop = dict(event, empty_policy="stop")
+    with patch("core.ocr_capture.capture_region_text",
+               return_value=OcrCaptureResult("", "", 8.0, "zh")),          patch("core.player.read_text", return_value="旧剪贴板"):
+        assert player._exec_ocr_capture(stop) is False
+    assert "脚本已停止" in player.last_ocr_capture["error"]
+
+    with patch("core.ocr_capture.capture_region_text", side_effect=RuntimeError("OCR timeout")):
+        assert player._exec_ocr_capture(event) is False
+    assert alerts and alerts[-1][0] == "error", alerts
+    with patch("core.ocr_capture.capture_region_text",
+               return_value=OcrCaptureResult("回放文字", "回放文字", 5.0, "zh")),          patch("core.player.write_text", return_value=True):
+        assert player._exec_events([event], None) is True
+    assert any("文字获取" in text for text in statuses), statuses
+    return "ocr_capture success/keep/clear/stop/error policies ok"
+
+
+def test_clipboard_write_retry():
+    import sys
+    import types
+    from unittest.mock import patch
+    from core.clipboard import write_text
+
+    calls = {"open": 0, "set": []}
+    class FakeClipboard:
+        @staticmethod
+        def OpenClipboard(_owner):
+            calls["open"] += 1
+            if calls["open"] <= 2:
+                raise RuntimeError("busy")
+        @staticmethod
+        def EmptyClipboard():
+            pass
+        @staticmethod
+        def SetClipboardData(fmt, value):
+            calls["set"].append((fmt, value))
+        @staticmethod
+        def CloseClipboard():
+            pass
+    fake_con = types.SimpleNamespace(CF_UNICODETEXT=13)
+    with patch.dict(sys.modules, {"win32clipboard": FakeClipboard, "win32con": fake_con}):
+        assert write_text("retry text", retries=4, retry_delay=0) is True
+    assert calls["open"] == 3, calls
+    assert calls["set"] == [(13, "retry text")], calls
+    return "clipboard write retries while occupied"
+
+
+def test_ocr_capture_script_roundtrip():
+    import tempfile
+    from core.script import ScriptDoc, describe_event
+    ev = {"type": "ocr_capture", "delay": 0, "region": [100, 200, 400, 120],
+          "trim": True, "preserve_lines": False, "empty_policy": "clear"}
+    path = Path(tempfile.mkdtemp()) / "ocr_capture.json"
+    ScriptDoc([ev], path).save()
+    loaded = ScriptDoc.load(path).events[0]
+    assert loaded == ev, loaded
+    desc = describe_event(ev)
+    assert desc["kind"] == "文字获取", desc
+    assert "清空剪贴板" in desc["params"], desc
+    return "ocr_capture save/load/description ok"
+
+
+def test_ocr_capture_single_step():
+    from app.page_record import RecordPageMixin
+    ev = {"type": "ocr_capture", "region": [1, 2, 30, 40],
+          "trim": True, "preserve_lines": True, "empty_policy": "keep"}
+    events, error = RecordPageMixin._single_step_events(None, [ev], 0)
+    assert error == "", error
+    assert events == [ev], events
+    return "ocr_capture is available for single-step execution"
+
+
+def test_single_step_status_messages():
+    from app.page_record import RecordPageMixin
+    mouse = {"type": "event", "event_type": "EM", "action_type": "mouse left down",
+             "action": [100, 200]}
+    mouse_up = {"type": "event", "event_type": "EM", "action_type": "mouse left up",
+                "action": [100, 200], "delay": 0}
+    long_up = dict(mouse_up, delay=1000)
+    key = {"type": "event", "event_type": "EK", "action_type": "key down",
+           "action": [65, "a", 0]}
+    key_up = {"type": "event", "event_type": "EK", "action_type": "key up",
+              "action": [65, "a", 0], "delay": 40}
+    key_long_up = dict(key_up, delay=1000)
+    click_msg = RecordPageMixin._single_step_result_message(mouse, [mouse, mouse_up])
+    assert "鼠标点击 左键" in click_msg and "X=100" in click_msg and "Y=200" in click_msg, click_msg
+    long_msg = RecordPageMixin._single_step_result_message(mouse, [mouse, long_up])
+    assert "鼠标长按 左键" in long_msg and "1000ms" in long_msg, long_msg
+    key_msg = RecordPageMixin._single_step_result_message(key, [key, key_up])
+    assert key_msg == "键盘按键 A", key_msg
+    key_long_msg = RecordPageMixin._single_step_result_message(key, [key, key_long_up])
+    assert "键盘长按 A" in key_long_msg and "1000ms" in key_long_msg, key_long_msg
+    return "mouse/keyboard single-step status messages ok"
+
+
 def test_native_label_pixel_font():
     from unittest.mock import patch
     import app.widgets as widgets
@@ -2040,8 +2247,19 @@ def main():
              test_mouse_click_modes_include_double_and_long_press,
              test_text_match_contains_and_not_contains,
              test_action_icon_custom_and_random_text,
+             test_ocr_capture_text_processing,
+             test_ocr_capture_player_policies,
+             test_clipboard_write_retry,
+             test_ocr_capture_script_roundtrip,
+             test_ocr_capture_single_step,
+             test_single_step_status_messages,
              test_text_match_numeric_comparisons,
              test_event_mouse_click_sequences,
+             test_keyboard_long_press_sequence,
+             test_player_mouse_effect_callback,
+             test_multiple_monitor_actions_preserved,
+             test_vdisplay_failure_clears_enabled,
+             test_script_name_validation,
              test_rule_priority_1_to_10_migration,
              test_rule_note_preserved,
              test_ocr_split_chinese_mark_merge,
